@@ -82,6 +82,7 @@ const state = {
   escalas: [],
   faltas: [],
   registrosPonto: [],
+  producaoMassa: [],
   dividasAdmin: [],
   pagamentosFunc: [],
   pagamentosForn: [],
@@ -93,7 +94,6 @@ const state = {
   usuarios: [],
   realtimeChannel: null,
   charts: {},
-  schemaCache: {},
   filters: {
     search: "",
     subgrupo: "TODOS",
@@ -104,8 +104,7 @@ const state = {
     finDataIni: "",
     finDataFim: ""
   },
-  compraCart: {},
-  fornecedorOrderDrafts: {}
+  compraCart: {}
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -394,6 +393,20 @@ function formatDateBR(dateStr) {
   return `${d}/${m}/${y}`;
 }
 
+function getLocalDateStr(d = new Date()) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function getPontoDateStr(r) {
+  if (!r?.criado_em) return "";
+  const d = new Date(r.criado_em);
+  if (Number.isNaN(d.getTime())) return String(r.criado_em).slice(0, 10);
+  return getLocalDateStr(d);
+}
+
 function daysUntilDate(dateStr) {
   if (!dateStr) return null;
   const clean = String(dateStr).slice(0, 10);
@@ -591,8 +604,8 @@ function buildFilterBar(container, { showSort = true, defaultSort = "desatualiza
   container.append(bar);
 }
 
-// ==================== COMPRESSÃO DE FOTO & GEOLOCALIZAÇÃO (PONTO) ====================
-function compressImageFile(file, maxWidth = 640, quality = 0.65) {
+// ==================== COMPRESSÃO ULTRA LEVE DE FOTO + GEOLOCALIZAÇÃO + LIMPEZA 3 MESES ====================
+function compressImageFile(file, maxWidth = 340, quality = 0.48) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error("Falha ao ler imagem."));
@@ -636,6 +649,69 @@ function getCurrentPositionPromise() {
   });
 }
 
+async function limparFotosAntigasMaisDe90Dias() {
+  try {
+    const limite90Dias = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
+    await supabase
+      .from("registros_ponto")
+      .update({ foto_base64: null })
+      .not("foto_base64", "is", null)
+      .lt("criado_em", limite90Dias);
+  } catch {
+    // Execução silenciosa em segundo plano
+  }
+}
+
+// ==================== AUDITORIA DE FALTAS POR FALTA DE FOTO ====================
+function getDiasSemFotoDoFuncionario(u, diasLookback = 14) {
+  if (!u || u.perfil === "admin" || u.ativo === false) return [];
+  const hoje = new Date();
+  hoje.setHours(12, 0, 0, 0);
+  const criadoUser = u.criado_em ? new Date(u.criado_em) : null;
+  if (criadoUser) criadoUser.setHours(0, 0, 0, 0);
+
+  const diasFalta = [];
+  for (let i = 1; i <= diasLookback; i++) {
+    const d = new Date(hoje);
+    d.setDate(d.getDate() - i);
+    if (criadoUser && d < criadoUser) continue;
+
+    const dateStr = getLocalDateStr(d);
+
+    // Ignora se havia folga programada
+    const temFolga = state.escalas.some(
+      (f) => f.usuario_id === u.id && String(f.data_folga || "").slice(0, 10) === dateStr
+    );
+    if (temFolga) continue;
+
+    // Ignora se a falta já foi registrada oficialmente
+    const faltaJaLancada = state.faltas.some(
+      (fl) => fl.usuario_id === u.id && String(fl.data_falta || "").slice(0, 10) === dateStr
+    );
+    if (faltaJaLancada) continue;
+
+    const pontosDoDia = state.registrosPonto.filter(
+      (r) => r.usuario_id === u.id && getPontoDateStr(r) === dateStr
+    );
+    const temEntrada = pontosDoDia.some((r) => (r.tipo || "ENTRADA") === "ENTRADA");
+    const temSaida = pontosDoDia.some((r) => r.tipo === "SAIDA");
+
+    if (!temEntrada || !temSaida) {
+      diasFalta.push({
+        data: dateStr,
+        temEntrada,
+        temSaida,
+        motivoAuto: !temEntrada && !temSaida
+          ? "Sem foto de entrada e sem foto de saída"
+          : !temEntrada
+            ? "Sem foto de entrada"
+            : "Sem foto de saída"
+      });
+    }
+  }
+  return diasFalta;
+}
+
 // ==================== CARREGAMENTO DE DADOS ====================
 async function safeSelect(table, orderCol = null, ascending = true) {
   try {
@@ -660,6 +736,7 @@ async function loadAllData() {
     escalas,
     faltas,
     registrosPonto,
+    producaoMassa,
     dividasAdmin,
     pagamentosFunc,
     pagamentosForn,
@@ -679,6 +756,7 @@ async function loadAllData() {
     safeSelect("escalas_folga", "data_folga", true),
     safeSelect("faltas_funcionarios", "data_falta", false),
     safeSelect("registros_ponto", "criado_em", false),
+    safeSelect("producao_massa", "data_producao", false),
     safeSelect("dividas_admin", "data_vencimento", true),
     safeSelect("pagamentos_funcionarios", "data_pagamento", false),
     safeSelect("pagamentos_fornecedores", "data_pagamento", false),
@@ -699,6 +777,7 @@ async function loadAllData() {
   state.escalas = escalas;
   state.faltas = faltas;
   state.registrosPonto = registrosPonto;
+  state.producaoMassa = producaoMassa;
   state.dividasAdmin = dividasAdmin;
   state.pagamentosFunc = pagamentosFunc;
   state.pagamentosForn = pagamentosForn;
@@ -715,7 +794,7 @@ function subscribeRealtime() {
     supabase.removeChannel(state.realtimeChannel);
   }
   state.realtimeChannel = supabase
-    .channel("pastelaria-v3-realtime")
+    .channel("pastelaria-v4-realtime")
     .on("postgres_changes", { event: "INSERT", schema: "public", table: "mensagens_equipe" }, async (payload) => {
       const msg = payload.new;
       const uid = state.profile?.id;
@@ -810,6 +889,10 @@ async function handleAuthenticated(session) {
   state.activeTab = "inicio";
   state.filters.sort = state.profile.perfil === "comprador" ? "alfabetica" : "desatualizado";
 
+  if (state.profile.perfil === "admin") {
+    await limparFotosAntigasMaisDe90Dias();
+  }
+
   await loadAllData();
   subscribeRealtime();
   updateNotifyBtn();
@@ -824,16 +907,22 @@ function getTabsForRole() {
   const pendingDeliveries = getPendingDeliveries().length;
 
   if (role === "funcionario") {
-    return [
+    const tabs = [
       { id: "inicio", label: "🏠 Início" },
-      { id: "ponto", label: "📸 Registrar Entrada" },
+      { id: "ponto", label: "📸 Ponto (Entrada/Saída)" }
+    ];
+    if (state.profile?.faz_massa) {
+      tabs.push({ id: "massa", label: "🫓 Produção de Massa" });
+    }
+    tabs.push(
       { id: "conferir", label: "📋 Conferir Estoque" },
       { id: "produtos", label: "📦 Consultar Produtos" },
       { id: "vales", label: "💸 Vale / Adiantamento" },
       { id: "recebimentos", label: "🚚 Recebimentos", badge: pendingDeliveries || null },
       { id: "mensagens", label: "💬 Mensagens & Folgas", badge: unread || null },
       { id: "minha_conta", label: "👤 Minha Conta" }
-    ];
+    );
+    return tabs;
   }
 
   if (role === "comprador") {
@@ -900,6 +989,7 @@ function renderMain() {
   if (role === "funcionario") {
     if (state.activeTab === "inicio") return renderFuncHub(container);
     if (state.activeTab === "ponto") return renderFuncPontoEntrada(container);
+    if (state.activeTab === "massa") return renderFuncProducaoMassa(container);
     if (state.activeTab === "conferir") return renderFuncConferir(container);
     if (state.activeTab === "produtos") return renderFuncProdutos(container);
     if (state.activeTab === "vales") return renderFuncVales(container);
@@ -926,7 +1016,216 @@ function renderMain() {
   renderAdminHub(container);
 }
 
-// ==================== EDITAR USUÁRIO (LÁPIS DO ADMIN) ====================
+// ==================== FICHA COMPLETA DO FUNCIONÁRIO (ADMIN) ====================
+function abrirModalFichaFuncionario(u) {
+  const uPontos = state.registrosPonto.filter((r) => r.usuario_id === u.id);
+  const uFaltas = state.faltas.filter((f) => f.usuario_id === u.id);
+  const uDiasSemFoto = getDiasSemFotoDoFuncionario(u, 14);
+  const uValesAbertos = state.pagamentosFunc.filter(
+    (p) => p.usuario_id === u.id && String(p.tipo_pagamento || "").toUpperCase() === "VALE" && p.status !== "ABATIDO"
+  );
+  const uPagamentos = state.pagamentosFunc.filter((p) => p.usuario_id === u.id);
+  const uMassas = state.producaoMassa.filter((m) => m.usuario_id === u.id);
+  const uMassasPendentes = uMassas.filter((m) => !m.pago);
+  const totalVales = uValesAbertos.reduce((a, b) => a + Number(b.valor || 0), 0);
+  const totalMassasPendentes = uMassasPendentes.reduce((a, b) => a + Number(b.valor_total || 0), 0);
+
+  openModal(`📋 Ficha Completa — ${getUserDisplayName(u)}`, (body) => {
+    body.append(
+      el("div", { class: "stats-grid" }, [
+        el("div", { class: "stat-box" }, [
+          el("div", { class: "stat-label", text: "Salário Base" }),
+          el("div", { class: "stat-value", text: formatMoney(u.valor_base_pagamento || 0) })
+        ]),
+        el("div", { class: "stat-box" }, [
+          el("div", { class: "stat-label", text: "Vales a Abater" }),
+          el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalVales) })
+        ]),
+        el("div", { class: "stat-box" }, [
+          el("div", { class: "stat-label", text: "Faltas Registradas" }),
+          el("div", { class: "stat-value", style: "color:var(--danger);", text: String(uFaltas.length) })
+        ]),
+        u.faz_massa
+          ? el("div", { class: "stat-box" }, [
+              el("div", { class: "stat-label", text: "Massas a Pagar (À Parte)" }),
+              el("div", { class: "stat-value", style: "color:var(--primary);", text: formatMoney(totalMassasPendentes) })
+            ])
+          : null
+      ]),
+      el("div", { style: "display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.75rem;" }, [
+        el("button", {
+          type: "button",
+          class: "btn btn-outline btn-sm",
+          text: "✏️ Editar Cadastro",
+          onClick: () => abrirModalEditarUsuario(u)
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn-success btn-sm",
+          text: "💵 Pagar Salário",
+          onClick: () => abrirModalPagarFuncionario(u, uValesAbertos)
+        }),
+        u.faz_massa
+          ? el("button", {
+              type: "button",
+              class: "btn btn-primary btn-sm",
+              text: "🫓 Pagar Massas à Parte",
+              onClick: () => abrirModalPagarMassasFuncionario(u, uMassasPendentes)
+            })
+          : null
+      ])
+    );
+
+    // 1. Dias sem foto (Faltas automáticas pendentes)
+    if (uDiasSemFoto.length) {
+      const boxSemFoto = el("div", { class: "card", style: "border-left:4px solid var(--danger);" }, [
+        el("h4", { class: "card-title", text: `⚠️ Dias Sem Foto de Ponto (${uDiasSemFoto.length})` })
+      ]);
+      for (const df of uDiasSemFoto.slice(0, 10)) {
+        boxSemFoto.append(
+          el("div", { class: "item-row alert-low" }, [
+            el("div", { class: "item-top" }, [
+              el("div", {}, [
+                el("strong", { text: formatDateBR(df.data) }),
+                el("div", { class: "page-subtitle", text: df.motivoAuto })
+              ]),
+              el("button", {
+                type: "button",
+                class: "btn btn-danger btn-sm",
+                text: "Confirmar Falta",
+                onClick: async () => {
+                  await safeDbInsert("faltas_funcionarios", {
+                    usuario_id: u.id,
+                    data_falta: df.data,
+                    justificada: false,
+                    motivo: `Falta automática: ${df.motivoAuto}`,
+                    registrado_por: state.profile.id
+                  });
+                  showToast(`Falta de ${formatDateBR(df.data)} confirmada!`, "success");
+                  await loadAllData();
+                  abrirModalFichaFuncionario(u);
+                }
+              })
+            ])
+          ])
+        );
+      }
+      body.append(boxSemFoto);
+    }
+
+    // 2. Fotos de Entrada e Saída
+    const boxPonto = el("div", { class: "card" }, [
+      el("h4", { class: "card-title", text: `📸 Registros de Ponto — Entrada e Saída (${uPontos.length})` })
+    ]);
+    if (!uPontos.length) {
+      boxPonto.append(el("p", { class: "page-subtitle", text: "Nenhuma foto de entrada/saída registrada." }));
+    } else {
+      for (const r of uPontos.slice(0, 20)) {
+        const isSaida = r.tipo === "SAIDA";
+        boxPonto.append(
+          el("div", { class: "item-row" }, [
+            el("div", { class: "item-top" }, [
+              el("div", { style: "display:flex; gap:0.65rem; align-items:center;" }, [
+                r.foto_base64
+                  ? el("img", {
+                      src: r.foto_base64,
+                      alt: `Ponto ${r.tipo || "ENTRADA"}`,
+                      style: "width:48px; height:48px; object-fit:cover; border-radius:8px; border:1px solid var(--border);"
+                    })
+                  : el("span", {
+                      class: "badge badge-neutral",
+                      text: "Foto expirada (+90d)"
+                    }),
+                el("div", {}, [
+                  el("strong", { text: `${isSaida ? "🔴 SAÍDA" : "🟢 ENTRADA"} • ${formatDateTime(r.criado_em)}` }),
+                  el("div", {
+                    class: "page-subtitle",
+                    text: `${r.latitude ? `GPS: ${Number(r.latitude).toFixed(5)}, ${Number(r.longitude).toFixed(5)}` : "Sem GPS"}${r.observacao ? ` • ${r.observacao}` : ""}`
+                  })
+                ])
+              ]),
+              r.latitude && r.longitude
+                ? el("a", {
+                    href: `https://www.google.com/maps?q=${r.latitude},${r.longitude}`,
+                    target: "_blank",
+                    rel: "noopener",
+                    class: "btn btn-outline btn-sm",
+                    text: "📍 Mapa"
+                  })
+                : null
+            ])
+          ])
+        );
+      }
+    }
+    body.append(boxPonto);
+
+    // 3. Produção de Massa Terceirizada (se aplicável)
+    if (u.faz_massa || uMassas.length) {
+      const boxMassa = el("div", { class: "card" }, [
+        el("h4", { class: "card-title", text: `🫓 Produção de Massa Terceirizada (${formatMoney(u.valor_por_massa || 0)}/massa)` })
+      ]);
+      if (!uMassas.length) {
+        boxMassa.append(el("p", { class: "page-subtitle", text: "Nenhuma produção de massa lançada." }));
+      } else {
+        for (const m of uMassas.slice(0, 15)) {
+          boxMassa.append(
+            el("div", { class: "item-row" }, [
+              el("div", { class: "item-top" }, [
+                el("div", {}, [
+                  el("strong", { text: `${formatDateBR(m.data_producao)} • ${m.quantidade} massa(s) = ${formatMoney(m.valor_total)}` }),
+                  m.observacao ? el("div", { class: "page-subtitle", text: m.observacao }) : null
+                ]),
+                el("span", {
+                  class: `badge ${m.pago ? "badge-success" : "badge-warning"}`,
+                  text: m.pago ? "Pago" : "A pagar"
+                })
+              ])
+            ])
+          );
+        }
+      }
+      body.append(boxMassa);
+    }
+
+    // 4. Histórico de Vales, Salários e Faltas
+    const boxFin = el("div", { class: "card" }, [
+      el("h4", { class: "card-title", text: "💸 Vales, Pagamentos e Faltas" })
+    ]);
+    for (const fl of uFaltas.slice(0, 10)) {
+      boxFin.append(
+        el("div", { class: "item-row alert-low" }, [
+          el("div", { class: "item-top" }, [
+            el("strong", { text: `🚫 Falta em ${formatDateBR(fl.data_falta)}${fl.motivo ? ` — ${fl.motivo}` : ""}` }),
+            el("span", { class: `badge ${fl.justificada ? "badge-info" : "badge-danger"}`, text: fl.justificada ? "Justificada" : "Falta" })
+          ])
+        ])
+      );
+    }
+    for (const pg of uPagamentos.slice(0, 15)) {
+      const isVale = String(pg.tipo_pagamento || "").toUpperCase() === "VALE";
+      boxFin.append(
+        el("div", { class: "item-row" }, [
+          el("div", { class: "item-top" }, [
+            el("div", {}, [
+              el("strong", { text: `${isVale ? "💸 Vale" : `💵 ${pg.tipo_pagamento}`} • ${formatMoney(pg.valor)}` }),
+              el("div", { class: "page-subtitle", text: `${formatDateBR(pg.data_pagamento)}${pg.observacao ? ` • ${pg.observacao}` : ""}` })
+            ]),
+            isVale
+              ? el("span", { class: `badge ${pg.status === "ABATIDO" ? "badge-neutral" : "badge-warning"}`, text: pg.status === "ABATIDO" ? "Abatido" : "A abater" })
+              : el("span", { class: "badge badge-success", text: "Pago" })
+          ])
+        ])
+      );
+    }
+    if (!uFaltas.length && !uPagamentos.length) {
+      boxFin.append(el("p", { class: "page-subtitle", text: "Nenhum registro de falta, vale ou pagamento." }));
+    }
+    body.append(boxFin);
+  });
+}
+
+// ==================== EDITAR USUÁRIO (LÁPIS DO ADMIN — INCLUI MASSA TERCEIRIZADA) ====================
 function abrirModalEditarUsuario(u) {
   openModal(`✏️ Editar Usuário — ${getUserDisplayName(u)}`, (body) => {
     const nomeInp = el("input", { type: "text", value: u.nome_completo || "" });
@@ -949,6 +1248,34 @@ function abrirModalEditarUsuario(u) {
     ]);
     const valBaseInp = createMoneyInput({ value: u.valor_base_pagamento || 0, placeholder: "0,00" });
     const recFields = buildRecorrenciaFields(`edit-user-${u.id}`, u);
+
+    // Função terceirizada: Produção de Massa
+    const fazMassaChkId = nextFieldId("edit-faz-massa");
+    const fazMassaChk = el("input", {
+      id: fazMassaChkId,
+      type: "checkbox",
+      checked: Boolean(u.faz_massa),
+      style: "width:20px; height:20px; accent-color: var(--primary);"
+    });
+    const valorMassaInp = createMoneyInput({ value: u.valor_por_massa || 25, placeholder: "25,00" });
+    const valorMassaWrap = formField("Valor pago por massa feita (R$)", valorMassaInp, {
+      helpText: "Pago à parte, sem necessidade de ponto para essa produção"
+    });
+    valorMassaWrap.classList.toggle("hidden", !fazMassaChk.checked);
+    fazMassaChk.addEventListener("change", () => {
+      valorMassaWrap.classList.toggle("hidden", !fazMassaChk.checked);
+    });
+
+    const massaBox = el("div", { class: "item-row", style: "margin-bottom:0.75rem;" }, [
+      el("label", {
+        for: fazMassaChkId,
+        style: "display:flex; align-items:center; gap:0.55rem; margin:0; cursor:pointer; font-weight:700;"
+      }, [
+        fazMassaChk,
+        "🫓 Faz massa terceirizada? (ganha por quantidade de massa feita, à parte do salário)"
+      ]),
+      valorMassaWrap
+    ]);
 
     const btnSalvar = el("button", {
       type: "button",
@@ -974,6 +1301,9 @@ function abrirModalEditarUsuario(u) {
 
         const recData = recFields.getValues();
         const isAtivo = ativoSel.value === "true";
+        const fazMassa = fazMassaChk.checked;
+        const valorPorMassa = fazMassa ? parseMoneyInput(valorMassaInp.value) : 0;
+
         const { error } = await safeDbUpdate(
           "usuarios",
           {
@@ -983,6 +1313,8 @@ function abrirModalEditarUsuario(u) {
             telefone_wpp: normalizePhoneBR(wppInp.value) || null,
             forma_pagamento_salario: formaSalSel.value,
             valor_base_pagamento: parseMoneyInput(valBaseInp.value),
+            faz_massa: fazMassa,
+            valor_por_massa: valorPorMassa,
             ...recData,
             ativo: isAtivo
           },
@@ -999,6 +1331,8 @@ function abrirModalEditarUsuario(u) {
           state.profile.nome_completo = novoNome;
           state.profile.username = novoLogin;
           state.profile.perfil = roleSel.value;
+          state.profile.faz_massa = fazMassa;
+          state.profile.valor_por_massa = valorPorMassa;
           const roleLabel = { admin: "Administrador", comprador: "Comprador", funcionario: "Funcionário" }[roleSel.value] || roleSel.value;
           $("#user-badge").textContent = `${novoNome} • ${roleLabel}`;
         }
@@ -1006,6 +1340,7 @@ function abrirModalEditarUsuario(u) {
         closeModal();
         showToast("Informações do usuário atualizadas!", "success");
         await loadAllData();
+        renderNav();
         renderMain();
       }
     });
@@ -1021,9 +1356,10 @@ function abrirModalEditarUsuario(u) {
         formField("Status", ativoSel)
       ]),
       el("div", { class: "grid-2" }, [
-        formField("Forma de Pagamento", formaSalSel),
-        formField("Valor Base (R$)", valBaseInp)
+        formField("Forma de Pagamento (Salário)", formaSalSel),
+        formField("Valor Base Salário (R$)", valBaseInp)
       ]),
+      massaBox,
       recFields.wrapper,
       btnSalvar
     );
@@ -1055,6 +1391,12 @@ function renderMinhaConta(container) {
       el("div", {}, [el("strong", { text: "Nome: " }), el("span", { text: getUserDisplayName(prof) })]),
       el("div", {}, [el("strong", { text: "Usuário de login: " }), el("span", { text: prof.username || "—" })]),
       el("div", {}, [el("strong", { text: "Perfil: " }), el("span", { text: prof.perfil || "—" })]),
+      prof.faz_massa
+        ? el("div", {}, [
+            el("strong", { text: "Função extra: " }),
+            el("span", { text: `🫓 Produção de Massa (${formatMoney(prof.valor_por_massa || 0)} por massa)` })
+          ])
+        : null,
       prof.telefone_wpp
         ? el("div", {}, [el("strong", { text: "WhatsApp: " }), el("span", { text: prof.telefone_wpp })])
         : null
@@ -1184,7 +1526,7 @@ function renderMinhaConta(container) {
 function abrirModalAdicionarDivida() {
   openModal("📌 Adicionar Dívida", (body) => {
     const descInp = el("input", { type: "text", placeholder: "Ex: Aluguel, Energia, IPVA, Empréstimo" });
-    const dtVencInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+    const dtVencInp = el("input", { type: "date", value: getLocalDateStr() });
     const recSel = el("select", {}, [
       el("option", { value: "UNICA", text: "Única (Não se repete)" }),
       el("option", { value: "SEMANAL", text: "Semanal" }),
@@ -1210,7 +1552,7 @@ function abrirModalAdicionarDivida() {
           titulo,
           valor_total: valorTotal,
           valor_pago: 0,
-          data_vencimento: dtVencInp.value || new Date().toISOString().slice(0, 10),
+          data_vencimento: dtVencInp.value || getLocalDateStr(),
           recorrencia: recSel.value,
           status: "NAO_PAGO",
           criado_por: state.profile.id
@@ -1348,15 +1690,22 @@ function renderFuncHub(container) {
   const pending = getPendingDeliveries();
   const overdue = pending.filter(isOverOneDay).length;
 
-  const hojeStr = new Date().toISOString().slice(0, 10);
-  const bateuHoje = state.registrosPonto.some(
-    (r) => r.usuario_id === state.profile.id && String(r.criado_em || "").startsWith(hojeStr)
+  const hojeStr = getLocalDateStr();
+  const pontosHoje = state.registrosPonto.filter(
+    (r) => r.usuario_id === state.profile.id && getPontoDateStr(r) === hojeStr
   );
+  const bateuEntradaHoje = pontosHoje.some((r) => (r.tipo || "ENTRADA") === "ENTRADA");
+  const bateuSaidaHoje = pontosHoje.some((r) => r.tipo === "SAIDA");
 
   const meusVales = state.pagamentosFunc.filter(
     (p) => p.usuario_id === state.profile.id && String(p.tipo_pagamento || "").toUpperCase() === "VALE" && p.status !== "ABATIDO"
   );
   const totalVales = meusVales.reduce((acc, v) => acc + Number(v.valor || 0), 0);
+
+  const minhasMassasPendentes = state.producaoMassa.filter(
+    (m) => m.usuario_id === state.profile.id && !m.pago
+  );
+  const totalMassas = minhasMassasPendentes.reduce((acc, m) => acc + Number(m.valor_total || 0), 0);
 
   container.append(
     el("div", { class: "page-header" }, [
@@ -1367,15 +1716,19 @@ function renderFuncHub(container) {
     ])
   );
 
-  if (!bateuHoje) {
+  if (!bateuEntradaHoje || !bateuSaidaHoje) {
+    const avisoTxt = !bateuEntradaHoje
+      ? "📸 Você ainda não tirou a foto de ENTRADA hoje (quem não tira foto leva falta)."
+      : "📸 Entrada registrada! Lembre-se de tirar a foto de SAÍDA ao encerrar o expediente.";
+
     container.append(
       el("div", { class: "card", style: "border-left: 5px solid var(--primary); background: var(--primary-soft);" }, [
-        el("strong", { text: "📸 Você ainda não registrou sua entrada hoje." }),
+        el("strong", { text: avisoTxt }),
         el("div", { style: "margin-top:0.45rem;" }, [
           el("button", {
             type: "button",
             class: "btn btn-primary btn-sm",
-            text: "Registrar Entrada Agora",
+            text: !bateuEntradaHoje ? "Registrar Foto de Entrada" : "Registrar Foto de Saída",
             onClick: () => {
               state.activeTab = "ponto";
               renderNav();
@@ -1399,11 +1752,24 @@ function renderFuncHub(container) {
   const tiles = [
     {
       icon: "📸",
-      title: "Registrar Entrada",
-      desc: "Tirar foto no local e registrar horário de chegada",
-      badge: bateuHoje ? "Registrado hoje" : "Pendente",
+      title: "Ponto (Entrada e Saída)",
+      desc: "1 foto no início do expediente e 1 foto no final",
+      badge: bateuEntradaHoje && bateuSaidaHoje ? "Completo hoje" : bateuEntradaHoje ? "Falta Saída" : "Pendente",
       tab: "ponto"
-    },
+    }
+  ];
+
+  if (state.profile?.faz_massa) {
+    tiles.push({
+      icon: "🫓",
+      title: "Produção de Massa",
+      desc: `Registrar massas feitas (${formatMoney(state.profile.valor_por_massa || 0)}/massa — à parte)`,
+      badge: totalMassas > 0 ? formatMoney(totalMassas) : null,
+      tab: "massa"
+    });
+  }
+
+  tiles.push(
     {
       icon: "📋",
       title: "Conferir Estoque",
@@ -1446,7 +1812,7 @@ function renderFuncHub(container) {
       badge: null,
       tab: "minha_conta"
     }
-  ];
+  );
 
   const grid = el("div", { class: "hub-grid" });
   for (const t of tiles) {
@@ -1474,126 +1840,285 @@ function renderFuncHub(container) {
   container.append(grid);
 }
 
-// ==================== REGISTRO DE ENTRADA (FOTO COMPRIMIDA + LOCALIZAÇÃO) ====================
-function renderFuncPontoEntrada(container) {
+// ==================== PRODUÇÃO DE MASSA TERCEIRIZADA (FUNCIONÁRIO) ====================
+function renderFuncProducaoMassa(container) {
   const uid = state.profile.id;
-  const meusPontos = state.registrosPonto.filter((r) => r.usuario_id === uid).slice(0, 15);
-  let compressedDataUrl = "";
-  let geoCoords = null;
+  const valorPorMassa = Number(state.profile.valor_por_massa || 0);
+  const minhasMassas = state.producaoMassa.filter((m) => m.usuario_id === uid);
+  const pendentes = minhasMassas.filter((m) => !m.pago);
+  const totalReceber = pendentes.reduce((acc, m) => acc + Number(m.valor_total || 0), 0);
 
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "📸 Registro de Entrada" }),
-        el("p", { class: "page-subtitle", text: "Tire uma foto sua no local de trabalho para confirmar o horário e localização" })
+        el("h2", { class: "page-title", text: "🫓 Produção de Massa (Terceirizada)" }),
+        el("p", {
+          class: "page-subtitle",
+          text: `Valor combinado: ${formatMoney(valorPorMassa)} por massa • Pago à parte do salário e sem precisar bater ponto`
+        })
       ])
     ])
   );
 
   const card = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "Registrar Chegada Agora" })
+    el("h3", { class: "card-title", text: "+ Registrar Massas Feitas" })
   ]);
 
-  const fileInput = el("input", {
-    type: "file",
-    accept: "image/*",
-    capture: "user"
+  const dtInp = el("input", { type: "date", value: getLocalDateStr() });
+  const qtdInp = el("input", { type: "number", step: "1", min: "1", value: "2" });
+  const obsInp = el("input", { type: "text", placeholder: "Observação opcional (ex: Massa da manhã)" });
+
+  const previewTotal = el("div", {
+    class: "badge badge-info",
+    style: "font-size:0.95rem; margin-bottom:0.65rem;",
+    text: `Valor desta produção: ${formatMoney(2 * valorPorMassa)}`
   });
 
-  const previewImg = el("img", {
-    alt: "Prévia da foto de entrada",
-    class: "hidden",
-    style: "max-width: 240px; border-radius: 10px; border: 1px solid var(--border); margin-top: 0.5rem;"
+  qtdInp.addEventListener("input", () => {
+    const q = Math.max(Number(qtdInp.value || 0), 0);
+    previewTotal.textContent = `Valor desta produção: ${formatMoney(q * valorPorMassa)}`;
   });
 
-  const statusGeo = el("div", {
-    class: "page-subtitle",
-    style: "margin-top:0.4rem;",
-    text: "📍 A localização será capturada automaticamente ao tirar a foto."
-  });
-
-  const obsInp = el("input", { type: "text", placeholder: "Observação opcional (ex: Turno da tarde)" });
-
-  fileInput.addEventListener("change", async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      compressedDataUrl = await compressImageFile(file, 520, 0.62);
-      previewImg.src = compressedDataUrl;
-      previewImg.classList.remove("hidden");
-
-      statusGeo.textContent = "📍 Obtendo localização GPS...";
-      geoCoords = await getCurrentPositionPromise();
-      if (geoCoords) {
-        statusGeo.textContent = `📍 Localização capturada (${geoCoords.latitude.toFixed(5)}, ${geoCoords.longitude.toFixed(5)})`;
-      } else {
-        statusGeo.textContent = "📍 Não foi possível obter GPS exato (verifique permissão de localização).";
-      }
-    } catch (err) {
-      showToast(err.message || "Erro ao processar foto.", "error");
-    }
-  });
-
-  const btnEnviarPonto = el("button", {
+  const btnSalvar = el("button", {
     type: "button",
-    class: "btn btn-success btn-block btn-lg",
-    text: "✓ Confirmar Entrada",
+    class: "btn btn-success btn-block",
+    text: "✓ Registrar Produção de Massa",
     onClick: async () => {
-      if (!compressedDataUrl) {
-        showToast("Tire uma foto sua no local antes de confirmar a entrada.", "error");
+      const qtd = Number(qtdInp.value || 0);
+      if (qtd <= 0) {
+        showToast("Informe a quantidade de massas feitas.", "error");
         return;
       }
-
-      if (!geoCoords) {
-        geoCoords = await getCurrentPositionPromise();
-      }
-
-      const nowIso = new Date().toISOString();
-      const { error } = await safeDbInsert("registros_ponto", {
+      const total = qtd * valorPorMassa;
+      const { error } = await safeDbInsert("producao_massa", {
         usuario_id: uid,
-        tipo: "ENTRADA",
-        foto_base64: compressedDataUrl,
-        latitude: geoCoords?.latitude ?? null,
-        longitude: geoCoords?.longitude ?? null,
-        precisao_metros: geoCoords?.precisao ?? null,
+        data_producao: dtInp.value || getLocalDateStr(),
+        quantidade: qtd,
+        valor_unitario: valorPorMassa,
+        valor_total: total,
+        pago: false,
         observacao: obsInp.value.trim() || null,
-        criado_em: nowIso
+        registrado_por: uid
       });
 
       if (error) {
-        showToast(`Erro ao registrar entrada: ${error.message}`, "error");
+        showToast(`Erro ao registrar produção: ${error.message}`, "error");
         return;
       }
 
-      compressedDataUrl = "";
-      previewImg.classList.add("hidden");
-      fileInput.value = "";
       obsInp.value = "";
-      showToast(`Entrada registrada às ${formatDateTime(nowIso)}!`, "success");
+      showToast(`${qtd} massa(s) registrada(s) (${formatMoney(total)})!`, "success");
       await loadAllData();
       renderMain();
     }
   });
 
   card.append(
-    formField("Foto no local (câmera)", fileInput, {
-      required: true,
-      helpText: "A foto é comprimida automaticamente para ocupar pouco espaço."
-    }),
-    previewImg,
-    statusGeo,
+    el("div", { class: "grid-2" }, [
+      formField("Data", dtInp, { required: true }),
+      formField("Quantidade de Massas Feitas", qtdInp, { required: true })
+    ]),
+    previewTotal,
     formField("Observação (opcional)", obsInp),
-    btnEnviarPonto
+    btnSalvar
   );
   container.append(card);
 
   const histCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "🕒 Meus Últimos Registros de Entrada" })
+    el("div", { class: "item-top", style: "margin-bottom:0.65rem;" }, [
+      el("h3", { class: "card-title", style: "margin:0;", text: "Minhas Produções de Massa" }),
+      el("span", { class: "badge badge-success", text: `A receber: ${formatMoney(totalReceber)}` })
+    ])
+  ]);
+
+  if (!minhasMassas.length) {
+    histCard.append(el("p", { class: "page-subtitle", text: "Nenhuma produção de massa registrada ainda." }));
+  } else {
+    for (const m of minhasMassas) {
+      histCard.append(
+        el("div", { class: "item-row" }, [
+          el("div", { class: "item-top" }, [
+            el("div", {}, [
+              el("strong", { text: `${formatDateBR(m.data_producao)} • ${m.quantidade} massa(s)` }),
+              el("div", { class: "page-subtitle", text: `${formatMoney(m.valor_total)}${m.observacao ? ` • ${m.observacao}` : ""}` })
+            ]),
+            el("span", {
+              class: `badge ${m.pago ? "badge-neutral" : "badge-warning"}`,
+              text: m.pago ? "Pago" : "A receber"
+            })
+          ])
+        ])
+      );
+    }
+  }
+  container.append(histCard);
+}
+
+// ==================== REGISTRO DE PONTO: 1 FOTO ENTRADA + 1 FOTO SAÍDA ====================
+function renderFuncPontoEntrada(container) {
+  const uid = state.profile.id;
+  const hojeStr = getLocalDateStr();
+  const meusPontos = state.registrosPonto.filter((r) => r.usuario_id === uid);
+  const pontosHoje = meusPontos.filter((r) => getPontoDateStr(r) === hojeStr);
+
+  const registroEntradaHoje = pontosHoje.find((r) => (r.tipo || "ENTRADA") === "ENTRADA");
+  const registroSaidaHoje = pontosHoje.find((r) => r.tipo === "SAIDA");
+
+  let compressedDataUrl = "";
+  let geoCoords = null;
+
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "📸 Ponto Diário (Entrada e Saída)" }),
+        el("p", {
+          class: "page-subtitle",
+          text: "Envie 1 foto no início do expediente e 1 foto no final. Quem não tirar foto será considerado falta."
+        })
+      ])
+    ])
+  );
+
+  // Status de hoje
+  container.append(
+    el("div", { class: "stats-grid" }, [
+      el("div", { class: "stat-box" }, [
+        el("div", { class: "stat-label", text: "1. Foto de Entrada (Hoje)" }),
+        el("div", {
+          class: "stat-value",
+          style: `font-size:1.1rem; color:${registroEntradaHoje ? "var(--success)" : "var(--danger)"};`,
+          text: registroEntradaHoje ? `✓ ${formatDateTime(registroEntradaHoje.criado_em)}` : "Pendente"
+        })
+      ]),
+      el("div", { class: "stat-box" }, [
+        el("div", { class: "stat-label", text: "2. Foto de Saída (Hoje)" }),
+        el("div", {
+          class: "stat-value",
+          style: `font-size:1.1rem; color:${registroSaidaHoje ? "var(--success)" : "var(--warning)"};`,
+          text: registroSaidaHoje ? `✓ ${formatDateTime(registroSaidaHoje.criado_em)}` : "Pendente"
+        })
+      ])
+    ])
+  );
+
+  if (registroEntradaHoje && registroSaidaHoje) {
+    container.append(
+      el("div", { class: "card", style: "border-left: 5px solid var(--success);" }, [
+        el("strong", { text: "✅ Ponto de hoje concluído! Você já enviou a foto de entrada e a foto de saída." })
+      ])
+    );
+  } else {
+    const tipoAtual = !registroEntradaHoje ? "ENTRADA" : "SAIDA";
+    const tituloPasso = tipoAtual === "ENTRADA"
+      ? "🟢 Registrar 1ª Foto: Início do Expediente (Entrada)"
+      : "🔴 Registrar 2ª Foto: Final do Expediente (Saída)";
+
+    const card = el("div", { class: "card" }, [
+      el("h3", { class: "card-title", text: tituloPasso })
+    ]);
+
+    const fileInput = el("input", {
+      type: "file",
+      accept: "image/*",
+      capture: "user"
+    });
+
+    const previewImg = el("img", {
+      alt: "Prévia da foto de ponto",
+      class: "hidden",
+      style: "max-width: 210px; border-radius: 10px; border: 1px solid var(--border); margin-top: 0.5rem;"
+    });
+
+    const statusGeo = el("div", {
+      class: "page-subtitle",
+      style: "margin-top:0.4rem;",
+      text: "📍 A localização será capturada automaticamente ao tirar a foto."
+    });
+
+    const obsInp = el("input", { type: "text", placeholder: "Observação opcional" });
+
+    fileInput.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        compressedDataUrl = await compressImageFile(file, 340, 0.48);
+        previewImg.src = compressedDataUrl;
+        previewImg.classList.remove("hidden");
+
+        statusGeo.textContent = "📍 Obtendo localização GPS...";
+        geoCoords = await getCurrentPositionPromise();
+        if (geoCoords) {
+          statusGeo.textContent = `📍 Localização capturada (${geoCoords.latitude.toFixed(5)}, ${geoCoords.longitude.toFixed(5)})`;
+        } else {
+          statusGeo.textContent = "📍 Não foi possível obter GPS exato (verifique permissão de localização).";
+        }
+      } catch (err) {
+        showToast(err.message || "Erro ao processar foto.", "error");
+      }
+    });
+
+    const btnEnviarPonto = el("button", {
+      type: "button",
+      class: `btn ${tipoAtual === "ENTRADA" ? "btn-success" : "btn-primary"} btn-block btn-lg`,
+      text: tipoAtual === "ENTRADA" ? "✓ Confirmar Foto de Entrada" : "✓ Confirmar Foto de Saída",
+      onClick: async () => {
+        if (!compressedDataUrl) {
+          showToast("Tire uma foto sua no local antes de confirmar.", "error");
+          return;
+        }
+
+        if (!geoCoords) {
+          geoCoords = await getCurrentPositionPromise();
+        }
+
+        const nowIso = new Date().toISOString();
+        const { error } = await safeDbInsert("registros_ponto", {
+          usuario_id: uid,
+          tipo: tipoAtual,
+          foto_base64: compressedDataUrl,
+          latitude: geoCoords?.latitude ?? null,
+          longitude: geoCoords?.longitude ?? null,
+          precisao_metros: geoCoords?.precisao ?? null,
+          observacao: obsInp.value.trim() || null,
+          criado_em: nowIso
+        });
+
+        if (error) {
+          showToast(`Erro ao registrar ponto: ${error.message}`, "error");
+          return;
+        }
+
+        compressedDataUrl = "";
+        previewImg.classList.add("hidden");
+        fileInput.value = "";
+        obsInp.value = "";
+        showToast(`${tipoAtual === "ENTRADA" ? "Entrada" : "Saída"} registrada às ${formatDateTime(nowIso)}!`, "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    card.append(
+      formField("Foto no local (câmera)", fileInput, {
+        required: true,
+        helpText: "A foto é compactada ao máximo e apagada automaticamente após 3 meses (mantendo os horários)."
+      }),
+      previewImg,
+      statusGeo,
+      formField("Observação (opcional)", obsInp),
+      btnEnviarPonto
+    );
+    container.append(card);
+  }
+
+  const histCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "🕒 Meus Últimos Registros de Entrada e Saída" })
   ]);
   if (!meusPontos.length) {
-    histCard.append(el("p", { class: "page-subtitle", text: "Nenhum registro de entrada ainda." }));
+    histCard.append(el("p", { class: "page-subtitle", text: "Nenhum registro de ponto ainda." }));
   } else {
-    for (const r of meusPontos) {
+    for (const r of meusPontos.slice(0, 20)) {
+      const isSaida = r.tipo === "SAIDA";
       histCard.append(
         el("div", { class: "item-row" }, [
           el("div", { class: "item-top" }, [
@@ -1601,12 +2126,12 @@ function renderFuncPontoEntrada(container) {
               r.foto_base64
                 ? el("img", {
                     src: r.foto_base64,
-                    alt: "Foto de entrada",
+                    alt: `Foto de ${isSaida ? "saída" : "entrada"}`,
                     style: "width:48px; height:48px; object-fit:cover; border-radius:8px;"
                   })
                 : null,
               el("div", {}, [
-                el("strong", { text: `Entrada: ${formatDateTime(r.criado_em)}` }),
+                el("strong", { text: `${isSaida ? "🔴 Saída" : "🟢 Entrada"}: ${formatDateTime(r.criado_em)}` }),
                 el("div", {
                   class: "page-subtitle",
                   text: r.latitude && r.longitude
@@ -1615,7 +2140,7 @@ function renderFuncPontoEntrada(container) {
                 })
               ])
             ]),
-            el("span", { class: "badge badge-success", text: "Registrado" })
+            el("span", { class: `badge ${isSaida ? "badge-info" : "badge-success"}`, text: isSaida ? "Saída" : "Entrada" })
           ])
         ])
       );
@@ -1651,7 +2176,7 @@ function renderFuncVales(container) {
     el("option", { value: "Itens", text: "Itens (Coxinha, Pastel, Suco...)" })
   ]);
   const valInp = createMoneyInput({ placeholder: "0,00" });
-  const dataInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+  const dataInp = el("input", { type: "date", value: getLocalDateStr() });
   const obsInp = el("input", { type: "text", placeholder: "Observação (ex: 2 coxinhas, 1 pastel e 1 suco)" });
 
   const btnRegistrar = el("button", {
@@ -1679,7 +2204,7 @@ function renderFuncVales(container) {
         tipo_pagamento: "VALE",
         forma_pagamento: tipoVale,
         valor,
-        data_pagamento: dataInp.value || new Date().toISOString().slice(0, 10),
+        data_pagamento: dataInp.value || getLocalDateStr(),
         observacao: obsInp.value.trim() || obsPadrao,
         status: "ABATER",
         registrado_por: uid
@@ -3251,12 +3776,86 @@ function renderAdminFornecedores(container) {
   renderRecebimentos(container);
 }
 
+// ==================== PAGAR MASSAS TERCEIRIZADAS À PARTE (ADMIN) ====================
+function abrirModalPagarMassasFuncionario(u, massasPendentes) {
+  const totalPendente = massasPendentes.reduce((acc, m) => acc + Number(m.valor_total || 0), 0);
+  const qtdTotal = massasPendentes.reduce((acc, m) => acc + Number(m.quantidade || 0), 0);
+
+  openModal(`🫓 Pagar Massas à Parte — ${getUserDisplayName(u)}`, (body) => {
+    const valInp = createMoneyInput({ value: totalPendente, placeholder: "0,00" });
+    const meioSel = el("select", {}, [
+      el("option", { value: "PIX", text: "PIX" }),
+      el("option", { value: "Dinheiro", text: "Dinheiro" }),
+      el("option", { value: "Cartão", text: "Cartão" })
+    ]);
+    const obsInp = el("input", {
+      type: "text",
+      value: `Pagamento de ${qtdTotal} massa(s) terceirizada(s)`
+    });
+
+    const btnPagar = el("button", {
+      type: "button",
+      class: "btn btn-success btn-block",
+      text: "✓ Confirmar Pagamento das Massas",
+      onClick: async () => {
+        const pago = parseMoneyInput(valInp.value);
+        if (pago <= 0) {
+          showToast("Informe um valor maior que zero.", "error");
+          return;
+        }
+
+        const hojeStr = getLocalDateStr();
+        const { error } = await safeDbInsert("pagamentos_funcionarios", {
+          usuario_id: u.id,
+          tipo_pagamento: "MASSA_TERCEIRIZADA",
+          forma_pagamento: meioSel.value,
+          valor: pago,
+          data_pagamento: hojeStr,
+          observacao: obsInp.value.trim() || `Massas terceirizadas (${qtdTotal} un)`,
+          status: "PAGO",
+          registrado_por: state.profile.id
+        });
+
+        if (error) {
+          showToast(`Erro ao registrar pagamento: ${error.message}`, "error");
+          return;
+        }
+
+        for (const m of massasPendentes) {
+          await safeDbUpdate(
+            "producao_massa",
+            { pago: true, data_pagamento: hojeStr },
+            "id",
+            m.id
+          );
+        }
+
+        closeModal();
+        showToast("Pagamento das massas registrado!", "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    body.append(
+      el("div", { class: "card", style: "background:var(--primary-soft);" }, [
+        el("strong", { text: `Total acumulado: ${qtdTotal} massa(s) = ${formatMoney(totalPendente)}` }),
+        el("div", { class: "page-subtitle", text: "Este pagamento é registrado separado do salário." })
+      ]),
+      formField("Valor a Pagar (R$)", valInp, { required: true }),
+      formField("Forma de Pagamento", meioSel),
+      formField("Observação", obsInp),
+      btnPagar
+    );
+  });
+}
+
 // ==================== ABA ADMIN: FUNCIONÁRIOS ====================
 function abrirModalPagarFuncionario(u, valesEmAberto) {
   const totalVales = valesEmAberto.reduce((a, b) => a + Number(b.valor || 0), 0);
   const baseDefault = Number(u.valor_base_pagamento || 0);
 
-  openModal(`Pagar Funcionário — ${getUserDisplayName(u)}`, (body) => {
+  openModal(`Pagar Salário — ${getUserDisplayName(u)}`, (body) => {
     const brutoInp = createMoneyInput({ value: baseDefault, placeholder: "0,00" });
     const abaterInp = createMoneyInput({ value: totalVales, placeholder: "0,00" });
     const pagoEfetivoInp = createMoneyInput({
@@ -3346,7 +3945,7 @@ function abrirModalPagarFuncionario(u, valesEmAberto) {
           valor_abatido: abater,
           valor_liquido_devido: liquidoDeveria,
           saldo_restante: faltaPagar,
-          data_pagamento: new Date().toISOString().slice(0, 10),
+          data_pagamento: getLocalDateStr(),
           observacao: obsInp.value.trim() || `Bruto: ${formatMoney(bruto)} | Abatido: ${formatMoney(abater)} | Restante: ${formatMoney(faltaPagar)}`,
           status: faltaPagar > 0 ? "PARCIAL" : "PAGO",
           registrado_por: state.profile.id
@@ -3402,22 +4001,25 @@ function renderAdminFuncionariosPainel(container) {
   const pagamentosNormais = state.pagamentosFunc.filter((p) => String(p.tipo_pagamento || "").toUpperCase() !== "VALE");
   const totalVales = valesAbertos.reduce((acc, v) => acc + Number(v.valor || 0), 0);
   const totalPagos = pagamentosNormais.reduce((acc, p) => acc + Number(p.valor || 0), 0);
+  const massasPendentesAll = state.producaoMassa.filter((m) => !m.pago);
+  const totalMassasPendentes = massasPendentesAll.reduce((acc, m) => acc + Number(m.valor_total || 0), 0);
 
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "👷 Funcionários — Pagamentos, Vales, Faltas e Ponto" }),
-        el("p", { class: "page-subtitle", text: "Controle de abatimento de vales, faltas, fotos de entrada e mensagens" })
+        el("h2", { class: "page-title", text: "👷 Funcionários — Ponto, Faltas, Salário, Vales e Massa" }),
+        el("p", { class: "page-subtitle", text: "Clique em 📋 Ficha para ver fotos de entrada/saída, faltas sem foto, salários, vales e produção de massa" })
       ])
     ]),
     el("div", { class: "stats-grid" }, [
       el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Vales em Aberto" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalVales) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Massas a Pagar (À Parte)" }), el("div", { class: "stat-value", style: "color:var(--primary);", text: formatMoney(totalMassasPendentes) })]),
       el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total Pago à Equipe" }), el("div", { class: "stat-value", text: formatMoney(totalPagos) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Faltas Registradas" }), el("div", { class: "stat-value", text: String(state.faltas.length) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Entradas com Foto" }), el("div", { class: "stat-value", text: String(state.registrosPonto.length) })])
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Faltas Registradas" }), el("div", { class: "stat-value", text: String(state.faltas.length) })])
     ])
   );
 
+  // Resumo por Funcionário (com Ficha Completa + Lápis + Pagar Salário + Pagar Massa)
   const resumoCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "📋 Resumo por Funcionário" })
   ]);
@@ -3425,6 +4027,16 @@ function renderAdminFuncionariosPainel(container) {
     const uValesList = valesAbertos.filter((v) => v.usuario_id === u.id);
     const uVales = uValesList.reduce((a, b) => a + Number(b.valor || 0), 0);
     const uFaltas = state.faltas.filter((f) => f.usuario_id === u.id).length;
+    const uDiasSemFoto = getDiasSemFotoDoFuncionario(u, 14).length;
+    const uMassasPend = massasPendentesAll.filter((m) => m.usuario_id === u.id);
+    const uTotalMassa = uMassasPend.reduce((a, b) => a + Number(b.valor_total || 0), 0);
+
+    const btnFicha = el("button", {
+      type: "button",
+      class: "btn btn-primary btn-sm",
+      text: "📋 Ficha / Fotos",
+      onClick: () => abrirModalFichaFuncionario(u)
+    });
 
     const btnEditUser = el("button", {
       type: "button",
@@ -3442,18 +4054,29 @@ function renderAdminFuncionariosPainel(container) {
             el("strong", { text: getUserDisplayName(u) }),
             el("div", {
               class: "page-subtitle",
-              text: `Modalidade: ${u.forma_pagamento_salario || "MENSAL"} (${formatMoney(u.valor_base_pagamento || 0)}) • ${formatRecorrenciaLabel(u)}${u.proxima_data_pagamento ? ` • Próx: ${formatDateBR(u.proxima_data_pagamento)}` : ""}`
+              text: `Salário: ${u.forma_pagamento_salario || "MENSAL"} (${formatMoney(u.valor_base_pagamento || 0)}) • ${formatRecorrenciaLabel(u)}${u.faz_massa ? ` • 🫓 Massa: ${formatMoney(u.valor_por_massa || 0)}/un` : ""}`
             })
           ]),
           el("div", { style: "display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;" }, [
-            el("span", { class: "badge badge-danger", text: `A abater: ${formatMoney(uVales)}` }),
+            u.faz_massa ? el("span", { class: "badge badge-info", text: `Massa: ${formatMoney(uTotalMassa)}` }) : null,
+            el("span", { class: "badge badge-danger", text: `Vales: ${formatMoney(uVales)}` }),
             el("span", { class: "badge badge-neutral", text: `Faltas: ${uFaltas}` }),
+            uDiasSemFoto > 0 ? el("span", { class: "badge badge-warning", text: `Sem foto: ${uDiasSemFoto}d` }) : null,
+            btnFicha,
             el("button", {
               type: "button",
               class: "btn btn-success btn-sm",
-              text: "💵 Pagar Funcionário",
+              text: "💵 Pagar Salário",
               onClick: () => abrirModalPagarFuncionario(u, uValesList)
             }),
+            u.faz_massa
+              ? el("button", {
+                  type: "button",
+                  class: "btn btn-outline btn-sm",
+                  text: "🫓 Pagar Massa",
+                  onClick: () => abrirModalPagarMassasFuncionario(u, uMassasPend)
+                })
+              : null,
             btnEditUser
           ])
         ])
@@ -3461,6 +4084,71 @@ function renderAdminFuncionariosPainel(container) {
     );
   }
   container.append(resumoCard);
+
+  // Lançar Produção de Massa Terceirizada (Admin)
+  const masseiros = listaEquipe.filter((u) => u.faz_massa);
+  if (masseiros.length) {
+    const massaAdminCard = el("div", { class: "card" }, [
+      el("h3", { class: "card-title", text: "🫓 Lançar Produção de Massa Terceirizada (Pago à Parte)" })
+    ]);
+    const mFuncSel = el("select", {}, [
+      ...masseiros.map((u) =>
+        el("option", {
+          value: u.id,
+          "data-valor": u.valor_por_massa || 0,
+          text: `${getUserDisplayName(u)} (${formatMoney(u.valor_por_massa || 0)}/massa)`
+        })
+      )
+    ]);
+    const mDataInp = el("input", { type: "date", value: getLocalDateStr() });
+    const mQtdInp = el("input", { type: "number", step: "1", min: "1", value: "2" });
+    const mObsInp = el("input", { type: "text", placeholder: "Observação (opcional)" });
+
+    const btnLancarMassaAdmin = el("button", {
+      type: "button",
+      class: "btn btn-primary btn-block",
+      text: "✓ Lançar Produção de Massa",
+      onClick: async () => {
+        const uid = mFuncSel.value;
+        const opt = mFuncSel.selectedOptions?.[0];
+        const vUnit = Number(opt?.getAttribute("data-valor") || 0);
+        const qtd = Number(mQtdInp.value || 0);
+        if (!uid || qtd <= 0) {
+          showToast("Selecione o funcionário e a quantidade de massas.", "error");
+          return;
+        }
+        const { error } = await safeDbInsert("producao_massa", {
+          usuario_id: uid,
+          data_producao: mDataInp.value || getLocalDateStr(),
+          quantidade: qtd,
+          valor_unitario: vUnit,
+          valor_total: qtd * vUnit,
+          pago: false,
+          observacao: mObsInp.value.trim() || null,
+          registrado_por: state.profile.id
+        });
+        if (error) {
+          showToast(`Erro ao lançar massa: ${error.message}`, "error");
+          return;
+        }
+        mObsInp.value = "";
+        showToast("Produção de massa lançada!", "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    massaAdminCard.append(
+      el("div", { class: "grid-3" }, [
+        formField("Funcionário (Massa)", mFuncSel),
+        formField("Data", mDataInp),
+        formField("Quantidade de Massas", mQtdInp)
+      ]),
+      formField("Observação", mObsInp),
+      btnLancarMassaAdmin
+    );
+    container.append(massaAdminCard);
+  }
 
   const gridActions = el("div", { class: "grid-2" });
 
@@ -3479,7 +4167,7 @@ function renderAdminFuncionariosPainel(container) {
     el("option", { value: "Cartão", text: "Cartão" })
   ]);
   const valInp = createMoneyInput({ placeholder: "0,00" });
-  const dataInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+  const dataInp = el("input", { type: "date", value: getLocalDateStr() });
   const obsInp = el("input", { type: "text", placeholder: "Observação (ex: 2 coxinhas, 1 pastel e 1 suco)" });
 
   const btnLancarVale = el("button", {
@@ -3497,7 +4185,7 @@ function renderAdminFuncionariosPainel(container) {
         tipo_pagamento: "VALE",
         forma_pagamento: meioSel.value,
         valor,
-        data_pagamento: dataInp.value || new Date().toISOString().slice(0, 10),
+        data_pagamento: dataInp.value || getLocalDateStr(),
         observacao: obsInp.value.trim() || (meioSel.value === "Itens" ? "Pegou itens" : null),
         status: "ABATER",
         registrado_por: state.profile.id
@@ -3514,7 +4202,7 @@ function renderAdminFuncionariosPainel(container) {
     }
   });
 
-  const faltaDataInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+  const faltaDataInp = el("input", { type: "date", value: getLocalDateStr() });
   const faltaJustSel = el("select", {}, [
     el("option", { value: "false", text: "Falta Não Justificada" }),
     el("option", { value: "true", text: "Falta Justificada (Atestado/Acordo)" })
@@ -3532,7 +4220,7 @@ function renderAdminFuncionariosPainel(container) {
       }
       const { error } = await safeDbInsert("faltas_funcionarios", {
         usuario_id: funcSel.value,
-        data_falta: faltaDataInp.value || new Date().toISOString().slice(0, 10),
+        data_falta: faltaDataInp.value || getLocalDateStr(),
         justificada: faltaJustSel.value === "true",
         motivo: faltaMotivoInp.value.trim() || null,
         registrado_por: state.profile.id
@@ -3663,14 +4351,16 @@ function renderAdminFuncionariosPainel(container) {
   gridActions.append(leftCard, msgCard);
   container.append(gridActions);
 
+  // Últimos registros de ponto (Entrada e Saída)
   const pontoCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "📸 Registros de Entrada da Equipe (Foto e Localização)" })
+    el("h3", { class: "card-title", text: "📸 Últimos Registros de Ponto (Entrada e Saída)" })
   ]);
   if (!state.registrosPonto.length) {
-    pontoCard.append(el("p", { class: "page-subtitle", text: "Nenhum registro de entrada enviado ainda." }));
+    pontoCard.append(el("p", { class: "page-subtitle", text: "Nenhum registro de ponto enviado ainda." }));
   } else {
     for (const r of state.registrosPonto.slice(0, 20)) {
       const nomeFunc = getUserDisplayName(userMap[r.usuario_id], "Funcionário");
+      const isSaida = r.tipo === "SAIDA";
       const mapsLink = r.latitude && r.longitude
         ? el("a", {
             href: `https://www.google.com/maps?q=${r.latitude},${r.longitude}`,
@@ -3688,12 +4378,12 @@ function renderAdminFuncionariosPainel(container) {
               r.foto_base64
                 ? el("img", {
                     src: r.foto_base64,
-                    alt: `Foto de entrada de ${nomeFunc}`,
+                    alt: `Foto de ponto de ${nomeFunc}`,
                     style: "width:54px; height:54px; object-fit:cover; border-radius:8px; border:1px solid var(--border);"
                   })
-                : null,
+                : el("span", { class: "badge badge-neutral", text: "Foto expirada (+90d)" }),
               el("div", {}, [
-                el("strong", { text: `${nomeFunc} — ${formatDateTime(r.criado_em)}` }),
+                el("strong", { text: `${nomeFunc} • ${isSaida ? "🔴 SAÍDA" : "🟢 ENTRADA"} — ${formatDateTime(r.criado_em)}` }),
                 el("div", {
                   class: "page-subtitle",
                   text: `${r.latitude ? `GPS: ${Number(r.latitude).toFixed(5)}, ${Number(r.longitude).toFixed(5)}` : "Sem GPS"}${r.observacao ? ` • ${r.observacao}` : ""}`
@@ -3707,61 +4397,6 @@ function renderAdminFuncionariosPainel(container) {
     }
   }
   container.append(pontoCard);
-
-  const faltasCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "🚫 Histórico de Faltas" })
-  ]);
-  if (!state.faltas.length) {
-    faltasCard.append(el("p", { class: "page-subtitle", text: "Nenhuma falta registrada." }));
-  } else {
-    for (const fl of state.faltas.slice(0, 20)) {
-      const nomeFunc = getUserDisplayName(userMap[fl.usuario_id], "Funcionário");
-      faltasCard.append(
-        el("div", { class: "item-row" }, [
-          el("div", { class: "item-top" }, [
-            el("div", {}, [
-              el("strong", { text: `${nomeFunc} — ${formatDateBR(fl.data_falta)}` }),
-              fl.motivo ? el("div", { class: "page-subtitle", text: fl.motivo }) : null
-            ]),
-            el("span", {
-              class: `badge ${fl.justificada ? "badge-info" : "badge-danger"}`,
-              text: fl.justificada ? "Justificada" : "Não Justificada"
-            })
-          ])
-        ])
-      );
-    }
-  }
-  container.append(faltasCard);
-
-  const histPagCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "📜 Histórico de Vales e Pagamentos" })
-  ]);
-  if (!state.pagamentosFunc.length) {
-    histPagCard.append(el("p", { class: "page-subtitle", text: "Nenhum vale ou pagamento registrado ainda." }));
-  } else {
-    for (const pg of state.pagamentosFunc.slice(0, 30)) {
-      const isVale = String(pg.tipo_pagamento || "").toUpperCase() === "VALE";
-      const nomeFunc = getUserDisplayName(userMap[pg.usuario_id], "Funcionário");
-      histPagCard.append(
-        el("div", { class: `item-row ${isVale && pg.status !== "ABATIDO" ? "alert-low" : ""}` }, [
-          el("div", { class: "item-top" }, [
-            el("div", {}, [
-              el("strong", { text: `${nomeFunc} — ${isVale ? "VALE / ADIANTAMENTO" : pg.tipo_pagamento}` }),
-              el("div", { class: "page-subtitle", text: `${formatDateBR(pg.data_pagamento)} • ${pg.forma_pagamento || "Dinheiro"}${pg.observacao ? ` • ${pg.observacao}` : ""}` })
-            ]),
-            el("div", { style: "display:flex; gap:0.35rem; align-items:center;" }, [
-              isVale
-                ? el("span", { class: `badge ${pg.status === "ABATIDO" ? "badge-neutral" : "badge-warning"}`, text: pg.status === "ABATIDO" ? "Abatido" : "Em aberto" })
-                : null,
-              el("span", { class: `badge ${isVale ? "badge-danger" : "badge-success"}`, text: formatMoney(pg.valor) })
-            ])
-          ])
-        ])
-      );
-    }
-  }
-  container.append(histPagCard);
 }
 
 // ==================== ABA ADMIN: PRODUTOS (EMOJI POR SUBGRUPO + FORNECEDOR CONDICIONAL) ====================
@@ -4095,7 +4730,7 @@ function getAllMoneyMovements() {
 }
 
 async function registrarEntradaCartaoDireta({ valor, dataRef, observacao }) {
-  const d = dataRef || new Date().toISOString().slice(0, 10);
+  const d = dataRef || getLocalDateStr();
   const { error } = await safeDbInsert("fechamentos_caixa", {
     data_inicio: d,
     data_fim: d,
@@ -4120,7 +4755,7 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
   ]);
 
   const valCartaoInp = createMoneyInput({ placeholder: "1.000,00" });
-  const dtCartaoInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+  const dtCartaoInp = el("input", { type: "date", value: getLocalDateStr() });
   const obsCartaoInp = el("input", { type: "text", placeholder: "Observação (ex: Vendas na maquininha)" });
 
   const btnAddCartao = el("button", {
@@ -4235,7 +4870,7 @@ function renderAdminDividasSection(container) {
   const titInp = el("input", { type: "text", placeholder: "Ex: IPVA Moto, IPTU Loja, 13º Funcionário, Fatura Cartão" });
   const valTotInp = createMoneyInput({ placeholder: "0,00" });
   const valPagoInp = createMoneyInput({ value: 0, placeholder: "0,00" });
-  const dtVencInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+  const dtVencInp = el("input", { type: "date", value: getLocalDateStr() });
   const recSel = el("select", {}, [
     el("option", { value: "UNICA", text: "Única (Não se repete)" }),
     el("option", { value: "SEMANAL", text: "Semanal" }),
@@ -4271,7 +4906,7 @@ function renderAdminDividasSection(container) {
         titulo,
         valor_total: valorTotal,
         valor_pago: valorPago,
-        data_vencimento: dtVencInp.value || new Date().toISOString().slice(0, 10),
+        data_vencimento: dtVencInp.value || getLocalDateStr(),
         recorrencia: recSel.value,
         status: st,
         observacao: obsInp.value.trim() || null,
@@ -4357,7 +4992,7 @@ function renderAdminDividasSection(container) {
                     titulo: d.titulo,
                     valor_total: tot,
                     valor_pago: 0,
-                    data_vencimento: base.toISOString().slice(0, 10),
+                    data_vencimento: getLocalDateStr(base),
                     recorrencia: d.recorrencia,
                     status: "NAO_PAGO",
                     observacao: d.observacao,
@@ -4483,7 +5118,7 @@ function renderAdminFinanceiro(container) {
     class: "btn btn-outline btn-sm",
     text: "Hoje",
     onClick: () => {
-      const h = new Date().toISOString().slice(0, 10);
+      const h = getLocalDateStr();
       state.filters.finDataIni = h;
       state.filters.finDataFim = h;
       renderMain();
@@ -4495,8 +5130,8 @@ function renderAdminFinanceiro(container) {
     text: "Este Mês",
     onClick: () => {
       const now = new Date();
-      const ini = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
-      const fim = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().slice(0, 10);
+      const ini = getLocalDateStr(new Date(now.getFullYear(), now.getMonth(), 1));
+      const fim = getLocalDateStr(new Date(now.getFullYear(), now.getMonth() + 1, 0));
       state.filters.finDataIni = ini;
       state.filters.finDataFim = fim;
       renderMain();
@@ -4548,7 +5183,7 @@ function renderAdminFinanceiro(container) {
   container.append(subNav);
 
   if (state.financeSubTab === "caixa") {
-    const hoje = new Date().toISOString().slice(0, 10);
+    const hoje = getLocalDateStr();
     const caixaCard = el("div", { class: "card" }, [
       el("h3", { class: "card-title", text: "🧾 Fechamento de Caixa (Por Dia ou Período)" }),
       el("p", { class: "page-subtitle", style: "margin-bottom:0.65rem;", text: "Para um único dia, deixe a Data Inicial e Data Final iguais." })
@@ -4804,7 +5439,7 @@ function renderAdminConfig(container) {
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "⚙️ Configurações, Equipe e Conta" }),
-        el("p", { class: "page-subtitle", text: "Cadastro de funcionários/equipe, regras de pagamento e prazos" })
+        el("p", { class: "page-subtitle", text: "Cadastro de funcionários/equipe, função terceirizada de massa, regras de pagamento e prazos" })
       ]),
       el("button", {
         type: "button",
@@ -4823,7 +5458,7 @@ function renderAdminConfig(container) {
     el("h3", { class: "card-title", text: "➕ Cadastrar Funcionário / Membro da Equipe" })
   ]);
   const nomeInp = el("input", { type: "text", placeholder: "Nome completo ou apelido" });
-  const userInp = el("input", { type: "text", placeholder: "Usuário de login (ex: joao, salao)" });
+  const userInp = el("input", { type: "text", placeholder: "Usuário de login (ex: cecilia, joao)" });
   const passInp = el("input", { type: "password", placeholder: "Senha do Usuário (mín. 6 caracteres)", autocomplete: "new-password" });
   const roleSel = el("select", {}, [
     el("option", { value: "funcionario", text: "Funcionário" }),
@@ -4840,6 +5475,31 @@ function renderAdminConfig(container) {
   ]);
   const valorBaseInp = createMoneyInput({ placeholder: "0,00" });
   const recFuncFields = buildRecorrenciaFields("func-new", { recorrencia_pagamento: "MENSAL_DIA", dia_pagamento: 6 });
+
+  // Massa terceirizada no cadastro
+  const cadMassaChkId = nextFieldId("cad-faz-massa");
+  const cadMassaChk = el("input", {
+    id: cadMassaChkId,
+    type: "checkbox",
+    style: "width:20px; height:20px; accent-color: var(--primary);"
+  });
+  const cadValorMassaInp = createMoneyInput({ value: 25, placeholder: "25,00" });
+  const cadValorMassaWrap = formField("Valor por massa feita (R$)", cadValorMassaInp);
+  cadValorMassaWrap.classList.add("hidden");
+  cadMassaChk.addEventListener("change", () => {
+    cadValorMassaWrap.classList.toggle("hidden", !cadMassaChk.checked);
+  });
+
+  const cadMassaBox = el("div", { class: "item-row", style: "margin-bottom:0.75rem;" }, [
+    el("label", {
+      for: cadMassaChkId,
+      style: "display:flex; align-items:center; gap:0.55rem; margin:0; cursor:pointer; font-weight:700;"
+    }, [
+      cadMassaChk,
+      "🫓 Também faz massa terceirizada? (ganha por massa feita, à parte do salário e sem precisar bater ponto)"
+    ]),
+    cadValorMassaWrap
+  ]);
 
   const btnCriarUser = el("button", {
     type: "button",
@@ -4866,6 +5526,7 @@ function renderAdminConfig(container) {
 
       const phone = normalizePhoneBR(wppInp.value);
       const recData = recFuncFields.getValues();
+      const fazMassa = cadMassaChk.checked;
       const { error: profErr } = await safeDbInsert("usuarios", {
         id: authData.user.id,
         username: loginClean,
@@ -4874,6 +5535,8 @@ function renderAdminConfig(container) {
         telefone_wpp: phone || null,
         forma_pagamento_salario: formaPgtoSalSel.value,
         valor_base_pagamento: parseMoneyInput(valorBaseInp.value),
+        faz_massa: fazMassa,
+        valor_por_massa: fazMassa ? parseMoneyInput(cadValorMassaInp.value) : 0,
         ...recData,
         ativo: true
       });
@@ -4888,6 +5551,8 @@ function renderAdminConfig(container) {
       passInp.value = "";
       wppInp.value = "";
       valorBaseInp.value = "";
+      cadMassaChk.checked = false;
+      cadValorMassaWrap.classList.add("hidden");
       showToast(`Usuário "${loginClean}" cadastrado!`, "success");
       await loadAllData();
       renderMain();
@@ -4903,16 +5568,17 @@ function renderAdminConfig(container) {
     el("div", { class: "grid-3" }, [
       formField("Perfil", roleSel),
       formField("Telefone WhatsApp", wppInp),
-      formField("Forma de Pagamento", formaPgtoSalSel)
+      formField("Forma de Pagamento (Salário)", formaPgtoSalSel)
     ]),
-    formField("Valor Base do Pagamento (R$)", valorBaseInp),
+    formField("Valor Base do Salário (R$)", valorBaseInp),
+    cadMassaBox,
     recFuncFields.wrapper,
     btnCriarUser
   );
   container.append(cadCard);
 
   const equipeCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "👥 Usuários Cadastrados (Clique no lápis para editar)" })
+    el("h3", { class: "card-title", text: "👥 Usuários Cadastrados (Clique no lápis para editar ou na ficha para detalhes)" })
   ]);
   for (const u of state.usuarios) {
     equipeCard.append(
@@ -4922,7 +5588,7 @@ function renderAdminConfig(container) {
             el("strong", { text: getUserDisplayName(u) }),
             el("div", {
               class: "page-subtitle",
-              text: `Login: ${u.username || "—"} • Perfil: ${u.perfil || "—"} • Base: ${formatMoney(u.valor_base_pagamento || 0)}`
+              text: `Login: ${u.username || "—"} • Perfil: ${u.perfil || "—"} • Salário: ${formatMoney(u.valor_base_pagamento || 0)}${u.faz_massa ? ` • 🫓 Massa: ${formatMoney(u.valor_por_massa || 0)}/un` : ""}`
             })
           ]),
           el("div", { style: "display:flex; gap:0.4rem; align-items:center;" }, [
@@ -4930,11 +5596,18 @@ function renderAdminConfig(container) {
               class: `badge ${u.ativo === false ? "badge-danger" : "badge-success"}`,
               text: u.ativo === false ? "Inativo" : "Ativo"
             }),
+            u.perfil !== "admin"
+              ? el("button", {
+                  type: "button",
+                  class: "btn btn-primary btn-sm",
+                  text: "📋 Ficha",
+                  onClick: () => abrirModalFichaFuncionario(u)
+                })
+              : null,
             el("button", {
               type: "button",
               class: "btn btn-outline btn-sm",
               title: `Editar ${getUserDisplayName(u)}`,
-              "aria-label": `Editar ${getUserDisplayName(u)}`,
               text: "✏️",
               onClick: () => abrirModalEditarUsuario(u)
             })
@@ -4945,37 +5618,36 @@ function renderAdminConfig(container) {
   }
   container.append(equipeCard);
 
-  const diasCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "Prazo de Alerta de Conferência Desatualizada" })
-  ]);
-  const diasInp = el("input", { type: "number", min: "1", max: "90", value: String(state.staleDays), style: "max-width:140px;" });
-  const btnDias = el("button", {
+  const diasInp = el("input", { type: "number", min: "1", max: "60", value: state.staleDays });
+  const btnSalvarPrazo = el("button", {
     type: "button",
     class: "btn btn-primary btn-sm",
-    text: "Aplicar Prazo",
+    text: "Aplicar",
     onClick: () => {
-      state.staleDays = Math.max(Number(diasInp.value || 7), 1);
-      showToast(`Alerta configurado para ${state.staleDays} dia(s).`, "success");
+      state.staleDays = Math.max(1, Number(diasInp.value || 7));
+      showToast(`Prazo atualizado para ${state.staleDays} dia(s).`, "success");
       renderMain();
     }
   });
-  diasCard.append(
-    el("div", { style: "display:flex; gap:0.6rem; align-items:flex-end; flex-wrap:wrap;" }, [
-      formField("Marcar como desatualizado após (dias)", diasInp),
-      btnDias
+
+  container.append(
+    el("div", { class: "card" }, [
+      el("h3", { class: "card-title", text: "⏱️ Prazo de Conferência Desatualizada" }),
+      el("div", { style: "display:flex; gap:0.5rem; align-items:center;" }, [
+        el("label", { for: nextFieldId("prazo"), style: "margin:0;", text: "Dias sem conferência:" }),
+        diasInp,
+        btnSalvarPrazo
+      ])
     ])
   );
-  container.append(diasCard);
 }
 
-// ==================== INICIALIZAÇÃO ====================
-async function init() {
+// ==================== BOOT ====================
+(async function init() {
   applyTheme();
   registerSW();
   const { data } = await supabase.auth.getSession();
   if (data?.session) {
     await handleAuthenticated(data.session);
   }
-}
-
-init();
+})();
