@@ -3,60 +3,95 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#ea580c" />
   <title>Pastelaria do Tiozinho — Gestão & Estoque</title>
   <link rel="icon" type="image/png" href="logo.png" />
+  <link rel="apple-touch-icon" href="logo.png" />
+  <link rel="manifest" href="manifest.json" />
   <link rel="stylesheet" href="styles.css" />
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js" defer></script>
 </head>
 <body>
-  <div id="toast-container" class="toast-container"></div>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <div id="modal-overlay" class="modal-overlay hidden">
+  <!-- Modal customizado do app (substitui confirm/alert nativos do navegador) -->
+  <div id="modal-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-header">
-        <h3 id="modal-title">Título</h3>
-        <button id="modal-close" class="btn-icon" aria-label="Fechar">✕</button>
+        <h3 id="modal-title">Confirmação</h3>
+        <button id="modal-close" type="button" class="btn-icon" aria-label="Fechar">✕</button>
       </div>
       <div id="modal-body" class="modal-body"></div>
     </div>
   </div>
 
+  <!-- Tela de Login -->
   <section id="login-screen" class="login-screen">
     <div class="login-card">
-      <img src="logo.png" alt="Logo Pastelaria do Tiozinho" class="brand-logo-img" style="width: 96px; height: 96px; max-width: 96px;" />
+      <img src="logo.png" alt="Logo Pastelaria do Tiozinho" class="brand-logo-img" />
       <h1>Pastelaria do Tiozinho</h1>
-      <p class="subtitle">Controle de Estoque e Compras</p>
+      <p class="subtitle">Controle de Estoque e Operação</p>
 
-      <form id="login-form">
+      <form id="login-form" autocomplete="on">
         <div class="form-group">
           <label for="login-username">Usuário</label>
-          <input type="text" id="login-username" placeholder="Ex: admin, cozinha, comprador" autocomplete="username" required />
+          <input
+            type="text"
+            id="login-username"
+            name="username"
+            placeholder="Ex: admin, cozinha, comprador"
+            autocomplete="username"
+            autocapitalize="none"
+            spellcheck="false"
+            required
+          />
         </div>
         <div class="form-group">
-          <label for="login-password">Senha ou PIN (mín. 6 dígitos)</label>
-          <input type="password" id="login-password" placeholder="••••••" autocomplete="current-password" required />
+          <label for="login-password">Chave de Acesso</label>
+          <input
+            type="password"
+            id="login-password"
+            name="password"
+            placeholder="Digite sua chave de acesso"
+            autocomplete="current-password"
+            data-lpignore="true"
+            data-form-type="other"
+            required
+          />
         </div>
         <button type="submit" class="btn btn-primary btn-block btn-lg" id="btn-login">
           Entrar no Sistema
         </button>
       </form>
-      <p class="login-footer">Acesso restrito. Solicite seu usuário ao administrador.</p>
+      <p class="login-footer">Acesso restrito à equipe da Pastelaria do Tiozinho.</p>
     </div>
   </section>
 
+  <!-- Shell Principal do Sistema -->
   <div id="app-shell" class="app-shell hidden">
     <header class="topbar">
-      <div class="topbar-left">
-        <img src="logo.png" alt="Logo Pastelaria do Tiozinho" class="topbar-logo-img" style="width: 38px; height: 38px; max-width: 38px;" />
-        <div>
+      <button id="btn-home-brand" type="button" class="topbar-brand-btn" title="Voltar para o Início">
+        <img src="logo.png" alt="Logo Pastelaria do Tiozinho" class="topbar-logo-img" />
+        <div class="topbar-text">
           <strong class="topbar-title">Pastelaria do Tiozinho</strong>
           <small id="user-badge" class="user-badge">Carregando...</small>
         </div>
+      </button>
+
+      <div class="topbar-actions">
+        <button id="btn-quick-home" type="button" class="btn btn-outline btn-sm" title="Ir para o Início">
+          🏠 Início
+        </button>
+        <button id="btn-notify-perm" type="button" class="btn btn-outline btn-sm hidden" title="Ativar notificações no celular">
+          🔔
+        </button>
+        <button id="btn-logout" type="button" class="btn btn-outline btn-sm">
+          Sair
+        </button>
       </div>
-      <button id="btn-logout" class="btn btn-outline btn-sm">Sair</button>
     </header>
 
-    <nav id="main-nav" class="main-nav"></nav>
+    <nav id="main-nav" class="main-nav" aria-label="Navegação principal"></nav>
     <main id="main-content" class="main-content"></main>
   </div>
 

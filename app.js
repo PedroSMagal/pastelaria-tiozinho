@@ -1,40 +1,108 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
 import { SUPABASE_URL, SUPABASE_ANON_KEY, INTERNAL_EMAIL_DOMAIN } from "./config.js";
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-const supabaseAdminCreator = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-  auth: { persistSession: false, autoRefreshToken: false }
+// Cliente secundário sem persistência de sessão para criar novos usuários sem deslogar o Admin
+const adminProvisionClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  auth: {
+    persistSession: false,
+    autoRefreshToken: false,
+    detectSessionInUrl: false
+  }
 });
 
 const state = {
-  user: null,
+  session: null,
   profile: null,
-  config: { dias_estoque_desatualizado: 7 },
-  setores: [],
-  categorias: [],
-  unidades: [],
-  fornecedores: [],
-  formasPagamento: [],
+  activeTab: "inicio",
+  staleDays: 7,
   produtos: [],
-  currentTab: null,
-  activeChart: null
+  fornecedores: [],
+  pedidosFornecedor: [],
+  necessidades: [],
+  locaisCompra: [],
+  mensagens: [],
+  escalas: [],
+  pagamentosFunc: [],
+  pagamentosForn: [],
+  compras: [],
+  conferencias: [],
+  formasPagamento: [],
+  usuarios: [],
+  realtimeChannel: null,
+  charts: {},
+  // Filtros reativos
+  filters: {
+    search: "",
+    subgrupo: "TODOS",
+    sort: "desatualizado",
+    localSearch: "",
+    localSort: "frequencia",
+    fornecedorSearch: ""
+  },
+  // Carrinho do comprador
+  compraCart: {} // { [produtoId]: { checked: boolean, qty: number, unitPrice: number } }
 };
 
 const $ = (sel) => document.querySelector(sel);
 
-function showToast(msg, type = "info") {
-  const container = $("#toast-container");
-  const el = document.createElement("div");
-  el.className = `toast toast-${type}`;
-  el.textContent = msg;
-  container.appendChild(el);
-  setTimeout(() => el.remove(), 4000);
+// ==================== PWA & NOTIFICAÇÕES ====================
+function registerSW() {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  }
 }
 
-function openModal(title, htmlContent) {
+function updateNotifyBtn() {
+  const btn = $("#btn-notify-perm");
+  if (!btn || !("Notification" in window)) return;
+  if (Notification.permission === "default") {
+    btn.classList.remove("hidden");
+  } else {
+    btn.classList.add("hidden");
+  }
+}
+
+async function requestNotifyPermission() {
+  if (!("Notification" in window)) return;
+  const perm = await Notification.requestPermission();
+  updateNotifyBtn();
+  if (perm === "granted") {
+    showToast("Notificações ativadas no dispositivo!", "success");
+  }
+}
+
+function triggerDeviceNotification(title, body) {
+  showToast(`${title}: ${body}`, "info");
+  if ("Notification" in window && Notification.permission === "granted") {
+    if (navigator.serviceWorker?.controller) {
+      navigator.serviceWorker.controller.postMessage({ type: "NOTIFY", title, body });
+    }
+    try {
+      new Notification(title, { body, icon: "logo.png", badge: "logo.png" });
+    } catch {
+      // Fallback silencioso caso o navegador bloqueie constructor direto
+    }
+  }
+}
+
+// ==================== TOAST & MODAL CUSTOMIZADO ====================
+function showToast(msg, type = "info") {
+  const container = $("#toast-container");
+  if (!container) return;
+  const el = document.createElement("div");
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  container.appendChild(el);
+  setTimeout(() => el.remove(), 3800);
+}
+
+function openModal(title, renderFn) {
   $("#modal-title").textContent = title;
-  $("#modal-body").innerHTML = htmlContent;
+  const body = $("#modal-body");
+  body.innerHTML = "";
+  renderFn(body);
   $("#modal-overlay").classList.remove("hidden");
 }
 
@@ -43,1367 +111,2071 @@ function closeModal() {
   $("#modal-body").innerHTML = "";
 }
 
-$("#modal-close").addEventListener("click", closeModal);
-$("#modal-overlay").addEventListener("click", (e) => {
+function confirmAction({ title = "Confirmar ação", message, confirmLabel = "Confirmar", cancelLabel = "Cancelar", danger = false }) {
+  return new Promise((resolve) => {
+    openModal(title, (body) => {
+      const p = document.createElement("p");
+      p.style.fontSize = "0.96rem";
+      p.style.lineHeight = "1.5";
+      p.textContent = message;
+
+      const actions = document.createElement("div");
+      actions.style.display = "flex";
+      actions.style.gap = "0.6rem";
+      actions.style.justifyContent = "flex-end";
+      actions.style.marginTop = "0.5rem";
+
+      const btnCancel = document.createElement("button");
+      btnCancel.type = "button";
+      btnCancel.className = "btn btn-outline";
+      btnCancel.textContent = cancelLabel;
+      btnCancel.onclick = () => {
+        closeModal();
+        resolve(false);
+      };
+
+      const btnConfirm = document.createElement("button");
+      btnConfirm.type = "button";
+      btnConfirm.className = `btn ${danger ? "btn-danger" : "btn-primary"}`;
+      btnConfirm.textContent = confirmLabel;
+      btnConfirm.onclick = () => {
+        closeModal();
+        resolve(true);
+      };
+
+      actions.append(btnCancel, btnConfirm);
+      body.append(p, actions);
+    });
+  });
+}
+
+$("#modal-close")?.addEventListener("click", closeModal);
+$("#modal-overlay")?.addEventListener("click", (e) => {
   if (e.target.id === "modal-overlay") closeModal();
 });
 
-const fmtMoney = (v) => Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
-const fmtDate = (iso) => iso ? new Date(iso).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" }) : "Nunca";
-
-function isStale(ultimaConferencia) {
-  if (!ultimaConferencia) return true;
-  const diffDays = (Date.now() - new Date(ultimaConferencia).getTime()) / (1000 * 60 * 60 * 24);
-  return diffDays >= state.config.dias_estoque_desatualizado;
+// ==================== HELPERS DE DOM & DADOS ====================
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k === "html") node.innerHTML = v;
+    else if (k.startsWith("on") && typeof v === "function") {
+      node.addEventListener(k.slice(2).toLowerCase(), v);
+    } else if (v !== false && v !== null && v !== undefined) {
+      node.setAttribute(k, v);
+    }
+  }
+  for (const c of Array.isArray(children) ? children : [children]) {
+    if (c === null || c === undefined) continue;
+    node.append(typeof c === "string" || typeof c === "number" ? document.createTextNode(String(c)) : c);
+  }
+  return node;
 }
 
-function usernameToEmail(username) {
-  const clean = username.trim().toLowerCase().replace(/\s+/g, "");
-  return clean.includes("@") ? clean : `${clean}${INTERNAL_EMAIL_DOMAIN}`;
+function normalizePhoneBR(raw) {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (!digits) return "";
+  return digits.startsWith("55") ? digits : `55${digits}`;
 }
 
-$("#login-form").addEventListener("submit", async (e) => {
+function formatMoney(val) {
+  return Number(val || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+}
+
+function formatDateTime(iso) {
+  if (!iso) return "Nunca";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+function formatDateBR(dateStr) {
+  if (!dateStr) return "—";
+  const [y, m, d] = String(dateStr).split("-");
+  if (!y || !m || !d) return dateStr;
+  return `${d}/${m}/${y}`;
+}
+
+function getSubgrupo(p) {
+  return (p.subgrupo && p.subgrupo.trim()) || (p.categoria_nome && p.categoria_nome.trim()) || "Geral";
+}
+
+function isStale(p) {
+  const refDate = p.ultima_conferencia_em || p.atualizado_em || p.criado_em;
+  if (!refDate) return true;
+  const diffDays = (Date.now() - new Date(refDate).getTime()) / (1000 * 60 * 60 * 24);
+  return diffDays >= state.staleDays;
+}
+
+function isLowStock(p) {
+  return Number(p.quantidade_atual || 0) < Number(p.limite_minimo || 0);
+}
+
+function getAllSubgrupos() {
+  const set = new Set(["Geral"]);
+  for (const p of state.produtos) {
+    set.add(getSubgrupo(p));
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b, "pt-BR"));
+}
+
+function getFilteredProdutos({ onlyLow = false } = {}) {
+  const q = state.filters.search.trim().toLowerCase();
+  const sub = state.filters.subgrupo;
+  const sort = state.filters.sort;
+
+  let list = state.produtos.filter((p) => p.ativo !== false);
+  if (onlyLow) {
+    list = list.filter((p) => isLowStock(p));
+  }
+  if (q) {
+    list = list.filter((p) => (p.nome || "").toLowerCase().includes(q) || getSubgrupo(p).toLowerCase().includes(q));
+  }
+  if (sub && sub !== "TODOS") {
+    list = list.filter((p) => getSubgrupo(p) === sub);
+  }
+
+  list.sort((a, b) => {
+    if (sort === "desatualizado") {
+      const sa = isStale(a) ? 1 : 0;
+      const sb = isStale(b) ? 1 : 0;
+      if (sa !== sb) return sb - sa;
+    }
+    return (a.nome || "").localeCompare(b.nome || "", "pt-BR");
+  });
+
+  return list;
+}
+
+function getUnreadMessagesCount() {
+  const uid = state.profile?.id;
+  return state.mensagens.filter((m) => !m.lida && (!m.destinatario_id || m.destinatario_id === uid)).length;
+}
+
+function getPendingDeliveries() {
+  return state.pedidosFornecedor.filter((p) => p.status !== "RECEBIDO" && p.status !== "CANCELADO");
+}
+
+function isOverOneDay(pedido) {
+  const ref = pedido.data_solicitacao || pedido.criado_em;
+  if (!ref) return false;
+  return (Date.now() - new Date(ref).getTime()) >= 24 * 60 * 60 * 1000;
+}
+
+function buildFilterBar(container, { showSort = true, defaultSort = "desatualizado" } = {}) {
+  const bar = el("div", { class: "filter-bar" });
+
+  const searchInput = el("input", {
+    type: "search",
+    placeholder: "🔍 Pesquisar por nome ou subgrupo...",
+    value: state.filters.search,
+    onInput: (e) => {
+      state.filters.search = e.target.value;
+      renderMain();
+    }
+  });
+
+  const subSelect = el("select", {
+    onChange: (e) => {
+      state.filters.subgrupo = e.target.value;
+      renderMain();
+    }
+  });
+  subSelect.append(el("option", { value: "TODOS", text: "Todos os Subgrupos" }));
+  for (const s of getAllSubgrupos()) {
+    subSelect.append(el("option", { value: s, text: s, selected: state.filters.subgrupo === s }));
+  }
+
+  bar.append(searchInput, subSelect);
+
+  if (showSort) {
+    if (!state.filters.sort) state.filters.sort = defaultSort;
+    const sortSelect = el("select", {
+      onChange: (e) => {
+        state.filters.sort = e.target.value;
+        renderMain();
+      }
+    });
+    sortSelect.append(
+      el("option", { value: "desatualizado", text: "Ordenar: Desatualizados primeiro", selected: state.filters.sort === "desatualizado" }),
+      el("option", { value: "alfabetica", text: "Ordenar: Ordem Alfabética (A–Z)", selected: state.filters.sort === "alfabetica" })
+    );
+    bar.append(sortSelect);
+  } else {
+    const sortAlpha = el("select", {
+      onChange: (e) => {
+        state.filters.sort = e.target.value;
+        renderMain();
+      }
+    });
+    sortAlpha.append(
+      el("option", { value: "alfabetica", text: "Ordenar: Ordem Alfabética (A–Z)", selected: state.filters.sort === "alfabetica" }),
+      el("option", { value: "desatualizado", text: "Ordenar: Desatualizados primeiro", selected: state.filters.sort === "desatualizado" })
+    );
+    bar.append(sortAlpha);
+  }
+
+  container.append(bar);
+}
+
+// ==================== CARREGAMENTO DE DADOS ====================
+async function safeSelect(table, orderCol = null, ascending = true) {
+  try {
+    let q = supabase.from(table).select("*");
+    if (orderCol) q = q.order(orderCol, { ascending });
+    const { data, error } = await q;
+    if (error) return [];
+    return data || [];
+  } catch {
+    return [];
+  }
+}
+
+async function loadAllData() {
+  const [
+    produtos,
+    fornecedores,
+    pedidosFornecedor,
+    necessidades,
+    locaisCompra,
+    mensagens,
+    escalas,
+    pagamentosFunc,
+    pagamentosForn,
+    compras,
+    conferencias,
+    formasPagamento,
+    usuarios
+  ] = await Promise.all([
+    safeSelect("produtos", "nome", true),
+    safeSelect("fornecedores", "nome", true),
+    safeSelect("pedidos_fornecedor", "criado_em", false),
+    safeSelect("necessidades_compra", "atualizado_em", false),
+    safeSelect("locais_compra", "frequencia_uso", false),
+    safeSelect("mensagens_equipe", "criado_em", false),
+    safeSelect("escalas_folga", "data_folga", true),
+    safeSelect("pagamentos_funcionarios", "data_pagamento", false),
+    safeSelect("pagamentos_fornecedores", "data_pagamento", false),
+    safeSelect("compras", "criado_em", false),
+    safeSelect("conferencias", "criado_em", false),
+    safeSelect("formas_pagamento", "nome", true),
+    safeSelect("usuarios", "nome", true)
+  ]);
+
+  state.produtos = produtos;
+  state.fornecedores = fornecedores;
+  state.pedidosFornecedor = pedidosFornecedor;
+  state.necessidades = necessidades;
+  state.locaisCompra = locaisCompra;
+  state.mensagens = mensagens;
+  state.escalas = escalas;
+  state.pagamentosFunc = pagamentosFunc;
+  state.pagamentosForn = pagamentosForn;
+  state.compras = compras;
+  state.conferencias = conferencias;
+  state.formasPagamento = formasPagamento;
+  state.usuarios = usuarios;
+}
+
+function subscribeRealtime() {
+  if (state.realtimeChannel) {
+    supabase.removeChannel(state.realtimeChannel);
+  }
+  state.realtimeChannel = supabase
+    .channel("pastelaria-v2-realtime")
+    .on("postgres_changes", { event: "INSERT", schema: "public", table: "mensagens_equipe" }, async (payload) => {
+      const msg = payload.new;
+      const uid = state.profile?.id;
+      if (!msg.destinatario_id || msg.destinatario_id === uid) {
+        await loadAllData();
+        renderNav();
+        renderMain();
+        triggerDeviceNotification(msg.titulo || "Novo aviso da Pastelaria", msg.conteudo || "");
+      }
+    })
+    .on("postgres_changes", { event: "*", schema: "public", table: "pedidos_fornecedor" }, async () => {
+      await loadAllData();
+      renderNav();
+      if (["inicio", "recebimentos", "fornecedores"].includes(state.activeTab)) {
+        renderMain();
+      }
+    })
+    .subscribe();
+}
+
+// ==================== AUTENTICAÇÃO ====================
+$("#login-form")?.addEventListener("submit", async (e) => {
   e.preventDefault();
+  const rawUser = $("#login-username").value.trim().toLowerCase();
+  const password = $("#login-password").value;
+  if (!rawUser || !password) return;
+
+  const email = rawUser.includes("@") ? rawUser : `${rawUser}${INTERNAL_EMAIL_DOMAIN}`;
   const btn = $("#btn-login");
   btn.disabled = true;
   btn.textContent = "Entrando...";
 
-  try {
-    const email = usernameToEmail($("#login-username").value);
-    const password = $("#login-password").value;
+  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+  btn.disabled = false;
+  btn.textContent = "Entrar no Sistema";
 
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) throw new Error("Usuário ou senha/PIN inválidos.");
-
-    await initSession();
-  } catch (err) {
-    showToast(err.message, "error");
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "Entrar no Sistema";
+  if (error || !data?.session) {
+    showToast("Usuário ou chave de acesso inválidos.", "error");
+    return;
   }
+
+  await handleAuthenticated(data.session);
 });
 
-$("#btn-logout").addEventListener("click", async () => {
+$("#btn-logout")?.addEventListener("click", async () => {
+  if (state.realtimeChannel) supabase.removeChannel(state.realtimeChannel);
   await supabase.auth.signOut();
-  state.user = null;
+  state.session = null;
   state.profile = null;
   $("#app-shell").classList.add("hidden");
   $("#login-screen").classList.remove("hidden");
 });
 
-async function initSession() {
-  const { data: { session } } = await supabase.auth.getSession();
-  if (!session) return;
+$("#btn-home-brand")?.addEventListener("click", () => {
+  state.activeTab = "inicio";
+  renderNav();
+  renderMain();
+});
 
-  state.user = session.user;
+$("#btn-quick-home")?.addEventListener("click", () => {
+  state.activeTab = "inicio";
+  renderNav();
+  renderMain();
+});
 
-  const { data: perfil, error } = await supabase
-    .from("usuarios")
-    .select("*, setores(nome)")
-    .eq("id", session.user.id)
-    .single();
+$("#btn-notify-perm")?.addEventListener("click", requestNotifyPermission);
 
-  if (error || !perfil || !perfil.ativo) {
+async function handleAuthenticated(session) {
+  state.session = session;
+  const uid = session.user.id;
+  const { data: prof } = await supabase.from("usuarios").select("*").eq("id", uid).maybeSingle();
+
+  state.profile = prof || {
+    id: uid,
+    nome: session.user.email?.split("@")[0] || "Usuário",
+    perfil: "funcionario",
+    ativo: true
+  };
+
+  if (state.profile.ativo === false) {
+    showToast("Seu usuário está desativado. Fale com o administrador.", "error");
     await supabase.auth.signOut();
-    showToast("Conta inativa ou sem permissão configurada.", "error");
     return;
   }
-
-  state.profile = perfil;
-  await loadBaseDictionaries();
 
   $("#login-screen").classList.add("hidden");
   $("#app-shell").classList.remove("hidden");
+  const roleLabel = { admin: "Administrador", comprador: "Comprador", funcionario: "Funcionário" }[state.profile.perfil] || state.profile.perfil;
+  $("#user-badge").textContent = `${state.profile.nome} • ${roleLabel}`;
 
-  const roleLabels = { admin: "Administrador", comprador: "Comprador", funcionario: "Funcionário" };
-  const setorTxt = perfil.setores?.nome ? ` • ${perfil.setores.nome}` : "";
-  $("#user-badge").textContent = `${perfil.nome_completo} (${roleLabels[perfil.perfil]}${setorTxt})`;
+  state.activeTab = "inicio";
+  state.filters.sort = state.profile.perfil === "comprador" ? "alfabetica" : "desatualizado";
 
-  buildNavigation();
+  await loadAllData();
+  subscribeRealtime();
+  updateNotifyBtn();
+  renderNav();
+  renderMain();
 }
 
-async function loadBaseDictionaries() {
-  const [cfg, set, cat, uni, pag] = await Promise.all([
-    supabase.from("configuracoes").select("*").eq("id", 1).single(),
-    supabase.from("setores").select("*").eq("ativo", true).order("nome"),
-    supabase.from("categorias").select("*").order("nome"),
-    supabase.from("unidades_medida").select("*").order("sigla"),
-    supabase.from("formas_pagamento").select("*").order("nome")
-  ]);
-
-  if (cfg.data) state.config = cfg.data;
-  state.setores = set.data || [];
-  state.categorias = cat.data || [];
-  state.unidades = uni.data || [];
-  state.formasPagamento = pag.data || [];
-
-  if (state.profile.perfil === "admin") {
-    const forn = await supabase.from("fornecedores").select("*").order("nome");
-    state.fornecedores = forn.data || [];
-  }
-}
-
-async function fetchProdutos() {
-  const { data, error } = await supabase
-    .from("produtos")
-    .select("*, categorias(nome), unidades_medida(sigla), setores(nome), fornecedores(nome, whatsapp, mensagem_padrao)")
-    .order("nome");
-  if (error) showToast("Erro ao carregar produtos.", "error");
-  state.produtos = data || [];
-  return state.produtos;
-}
-
-function buildNavigation() {
-  const role = state.profile.perfil;
-  let tabs = [];
+// ==================== NAVEGAÇÃO POR PERFIL ====================
+function getTabsForRole() {
+  const role = state.profile?.perfil;
+  const unread = getUnreadMessagesCount();
+  const pendingDeliveries = getPendingDeliveries().length;
 
   if (role === "funcionario") {
-    tabs = [
-      { id: "conferencia", icon: "📋", label: "Conferir Estoque" },
-      { id: "estoque_view", icon: "📦", label: "Consultar Produtos" },
-      { id: "minhas_conf", icon: "🕒", label: "Meu Histórico" }
-    ];
-  } else if (role === "comprador") {
-    tabs = [
-      { id: "mercado", icon: "🛒", label: "Lista de Mercado" },
-      { id: "minhas_compras", icon: "🧾", label: "Compras Feitas" }
-    ];
-  } else if (role === "admin") {
-    tabs = [
-      { id: "dashboard", icon: "📊", label: "Início" },
-      { id: "necessidades", icon: "⚡", label: "Aprovar Compras" },
-      { id: "mercado", icon: "🛒", label: "Mercado" },
-      { id: "fornecedores", icon: "🚚", label: "Fornecedores" },
-      { id: "conferencia", icon: "📋", label: "Conferência" },
-      { id: "produtos", icon: "🥟", label: "Produtos" },
-      { id: "financeiro", icon: "💰", label: "Financeiro" },
-      { id: "relatorios", icon: "📈", label: "Consumo" },
-      { id: "admin_cadastros", icon: "⚙️", label: "Cadastros" }
+    return [
+      { id: "inicio", label: "🏠 Início" },
+      { id: "conferir", label: "📋 Conferir Estoque" },
+      { id: "produtos", label: "📦 Consultar Produtos" },
+      { id: "recebimentos", label: "🚚 Recebimentos", badge: pendingDeliveries || null },
+      { id: "mensagens", label: "💬 Mensagens", badge: unread || null },
+      { id: "historico", label: "🕒 Meu Histórico" }
     ];
   }
 
+  if (role === "comprador") {
+    const lowCount = state.produtos.filter((p) => p.ativo !== false && isLowStock(p)).length;
+    return [
+      { id: "inicio", label: "🏠 Início" },
+      { id: "lista_mercado", label: "🛒 Lista de Mercado", badge: lowCount || null },
+      { id: "consultar_compra", label: "🔎 Consultar Produtos" },
+      { id: "compras_feitas", label: "✅ Compras Feitas" }
+    ];
+  }
+
+  // Administrador (sem "Aprovar Compras", com "Equipe")
+  const overdueCount = getPendingDeliveries().filter(isOverOneDay).length;
+  return [
+    { id: "inicio", label: "🏠 Início", badge: overdueCount || null },
+    { id: "fornecedores", label: "🏭 Fornecedores", badge: overdueCount || null },
+    { id: "equipe", label: "👥 Equipe & Folgas" },
+    { id: "produtos", label: "📦 Produtos" },
+    { id: "financeiro", label: "💰 Financeiro & Consumo" },
+    { id: "cadastros", label: "⚙️ Cadastros" }
+  ];
+}
+
+function renderNav() {
   const nav = $("#main-nav");
-  nav.innerHTML = tabs
-    .map((t) => `<button class="nav-btn" data-tab="${t.id}"><span>${t.icon}</span> ${t.label}</button>`)
-    .join("");
-
-  nav.querySelectorAll(".nav-btn").forEach((btn) => {
-    btn.addEventListener("click", () => navigateTo(btn.dataset.tab));
-  });
-
-  navigateTo(tabs[0].id);
+  nav.innerHTML = "";
+  for (const t of getTabsForRole()) {
+    const btn = el(
+      "button",
+      {
+        type: "button",
+        class: `nav-btn ${state.activeTab === t.id ? "active" : ""}`,
+        onClick: () => {
+          state.activeTab = t.id;
+          renderNav();
+          renderMain();
+        }
+      },
+      [
+        t.label,
+        t.badge ? el("span", { class: "nav-counter", text: String(t.badge) }) : null
+      ]
+    );
+    nav.append(btn);
+  }
 }
 
-async function navigateTo(tabId) {
-  state.currentTab = tabId;
-  document.querySelectorAll(".nav-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tab === tabId);
-  });
+function renderMain() {
+  Object.values(state.charts).forEach((ch) => ch?.destroy?.());
+  state.charts = {};
 
-  if (state.activeChart) {
-    state.activeChart.destroy();
-    state.activeChart = null;
+  const container = $("#main-content");
+  container.innerHTML = "";
+
+  const role = state.profile?.perfil;
+  if (role === "funcionario") {
+    if (state.activeTab === "inicio") return renderFuncHub(container);
+    if (state.activeTab === "conferir") return renderFuncConferir(container);
+    if (state.activeTab === "produtos") return renderFuncProdutos(container);
+    if (state.activeTab === "recebimentos") return renderRecebimentos(container, { allowFunc: true });
+    if (state.activeTab === "mensagens") return renderFuncMensagens(container);
+    if (state.activeTab === "historico") return renderFuncHistorico(container);
   }
 
-  const main = $("#main-content");
-  main.innerHTML = `<p style="text-align:center;padding:2rem;color:var(--text-muted)">Carregando...</p>`;
+  if (role === "comprador") {
+    if (state.activeTab === "inicio") return renderCompradorHub(container);
+    if (state.activeTab === "lista_mercado") return renderCompradorLista(container, { onlyLow: true });
+    if (state.activeTab === "consultar_compra") return renderCompradorLista(container, { onlyLow: false });
+    if (state.activeTab === "compras_feitas") return renderCompradorHistorico(container);
+  }
 
-  const routes = {
-    dashboard: renderDashboardAdm,
-    conferencia: renderConferencia,
-    estoque_view: renderConsultaEstoque,
-    minhas_conf: renderMinhasConferencias,
-    necessidades: renderAprovacaoCompras,
-    mercado: renderComprasMercado,
-    minhas_compras: renderMinhasCompras,
-    fornecedores: renderFornecedores,
-    produtos: renderProdutosAdm,
-    financeiro: renderFinanceiro,
-    relatorios: renderRelatoriosConsumo,
-    admin_cadastros: renderCadastrosGerais
-  };
+  // Admin
+  if (state.activeTab === "inicio") return renderAdminHub(container);
+  if (state.activeTab === "fornecedores") return renderAdminFornecedores(container);
+  if (state.activeTab === "equipe") return renderAdminEquipe(container);
+  if (state.activeTab === "produtos") return renderAdminProdutos(container);
+  if (state.activeTab === "financeiro") return renderAdminFinanceiro(container);
+  if (state.activeTab === "cadastros") return renderAdminCadastros(container);
 
-  if (routes[tabId]) await routes[tabId]();
+  renderAdminHub(container);
 }
 
-async function renderDashboardAdm() {
-  await fetchProdutos();
-  const ativos = state.produtos.filter((p) => p.ativo);
-  const baixos = ativos.filter((p) => Number(p.quantidade_atual) < Number(p.limite_minimo));
-  const desatualizados = ativos.filter((p) => isStale(p.ultima_conferencia));
-
-  const inicioMes = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString();
-
-  const [necRes, pedRes, pagRes] = await Promise.all([
-    supabase.from("necessidades_compra").select("id, status, fonte").in("status", ["PENDENTE", "APROVADA"]),
-    supabase.from("pedidos_fornecedor").select("id").in("status", ["AGUARDANDO_SOLICITACAO", "SOLICITADO", "AGUARDANDO_ENTREGA"]),
-    supabase.from("pagamentos").select("valor").gte("data_pagamento", inicioMes)
-  ]);
-
-  const pendentesAprovacao = (necRes.data || []).filter((n) => n.status === "PENDENTE").length;
-  const mercadoAguardando = (necRes.data || []).filter((n) => n.status === "APROVADA" && n.fonte === "MERCADO").length;
-  const pedidosAbertos = (pedRes.data || []).length;
-  const totalMes = (pagRes.data || []).reduce((acc, p) => acc + Number(p.valor), 0);
-
-  $("#main-content").innerHTML = `
-    <div class="section-header">
-      <h2>Painel Administrativo</h2>
-    </div>
-
-    <div class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-label">Produtos Ativos</div>
-        <div class="kpi-value">${ativos.length}</div>
-      </div>
-      <div class="kpi-card ${baixos.length ? "danger" : "success"}">
-        <div class="kpi-label">Abaixo do Mínimo</div>
-        <div class="kpi-value">${baixos.length}</div>
-      </div>
-      <div class="kpi-card ${desatualizados.length ? "warning" : ""}">
-        <div class="kpi-label">Conferência Atrasada</div>
-        <div class="kpi-value">${desatualizados.length}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Mercado Aguardando</div>
-        <div class="kpi-value">${mercadoAguardando}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Pedidos Fornecedor</div>
-        <div class="kpi-value">${pedidosAbertos}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Gasto no Mês</div>
-        <div class="kpi-value" style="font-size:1.25rem">${fmtMoney(totalMes)}</div>
-      </div>
-    </div>
-
-    <h3 style="margin-bottom:0.65rem;font-size:1rem">Acesso Rápido</h3>
-    <div class="shortcut-grid">
-      <button class="shortcut-btn" data-go="necessidades"><span>⚡</span>Aprovar (${pendentesAprovacao})</button>
-      <button class="shortcut-btn" data-go="conferencia"><span>📋</span>Conferência</button>
-      <button class="shortcut-btn" data-go="mercado"><span>🛒</span>Mercado</button>
-      <button class="shortcut-btn" data-go="fornecedores"><span>🚚</span>Fornecedores</button>
-      <button class="shortcut-btn" data-go="financeiro"><span>💰</span>Financeiro</button>
-      <button class="shortcut-btn" data-go="produtos"><span>🥟</span>Produtos</button>
-      <button class="shortcut-btn" data-go="relatorios"><span>📈</span>Consumo</button>
-      <button class="shortcut-btn" data-go="admin_cadastros"><span>👥</span>Usuários/Config</button>
-    </div>
-
-    ${baixos.length ? `
-      <h3 style="margin-bottom:0.5rem;color:var(--danger)">⚠️ Produtos Abaixo do Mínimo</h3>
-      ${baixos.map((p) => `
-        <div class="card card-low">
-          <div class="card-top">
-            <div>
-              <div class="card-title">${p.nome}</div>
-              <div class="card-meta">${p.setores?.nome} • ${p.categorias?.nome} • Fonte: ${p.fonte}</div>
-            </div>
-            <span class="badge badge-danger">Atual: ${p.quantidade_atual} / Mín: ${p.limite_minimo} ${p.unidades_medida?.sigla}</span>
-          </div>
-        </div>
-      `).join("")}
-    ` : ""}
-  `;
-
-  $("#main-content").querySelectorAll(".shortcut-btn").forEach((b) => {
-    b.addEventListener("click", () => navigateTo(b.dataset.go));
-  });
-}
-
-async function renderConferencia() {
-  await fetchProdutos();
-  const defaultSetor = state.profile.setor_id || (state.setores[0]?.id ?? "");
-
-  $("#main-content").innerHTML = `
-    <div class="section-header">
-      <h2>Conferência Física de Estoque</h2>
-    </div>
-    <p style="font-size:0.9rem;color:var(--text-muted);margin-bottom:0.85rem">
-      Informe a quantidade exata que existe fisicamente agora. O valor informado <strong>substitui</strong> o estoque anterior.
-    </p>
-    <div class="filter-bar">
-      <select id="conf-setor-filter">
-        <option value="TODOS">Todos os Setores</option>
-        ${state.setores.map((s) => `<option value="${s.id}" ${s.id === defaultSetor ? "selected" : ""}>Setor: ${s.nome}</option>`).join("")}
-      </select>
-      <input type="search" id="conf-search" placeholder="Buscar produto..." />
-    </div>
-    <div id="conf-list"></div>
-  `;
-
-  const renderList = () => {
-    const setorId = $("#conf-setor-filter").value;
-    const term = $("#conf-search").value.toLowerCase();
-
-    const lista = state.produtos.filter((p) => {
-      if (!p.ativo) return false;
-      if (setorId !== "TODOS" && p.setor_id !== setorId) return false;
-      if (term && !p.nome.toLowerCase().includes(term)) return false;
-      return true;
-    });
-
-    if (!lista.length) {
-      $("#conf-list").innerHTML = `<div class="card">Nenhum produto encontrado neste setor.</div>`;
-      return;
-    }
-
-    $("#conf-list").innerHTML = lista.map((p) => {
-      const low = Number(p.quantidade_atual) < Number(p.limite_minimo);
-      const stale = isStale(p.ultima_conferencia);
-      const cardClass = low ? "card-low" : stale ? "card-stale" : "card-ok";
-
-      return `
-        <div class="card ${cardClass}">
-          <div class="card-top">
-            <div>
-              <div class="card-title">${p.nome}</div>
-              <div class="card-meta">${p.categorias?.nome} • Setor: ${p.setores?.nome}</div>
-              <div class="card-meta">Última conf.: ${fmtDate(p.ultima_conferencia)}</div>
-            </div>
-            <div style="text-align:right">
-              <span class="badge ${low ? "badge-danger" : "badge-neutral"}">
-                Sistema: ${p.quantidade_atual} ${p.unidades_medida?.sigla}
-              </span>
-              ${stale ? `<br><span class="badge badge-warning" style="margin-top:4px">Desatualizado</span>` : ""}
-            </div>
-          </div>
-          <div class="inline-action">
-            <input type="number" step="0.01" min="0" placeholder="Qtd física" id="inp-conf-${p.id}" />
-            <span style="font-weight:700">${p.unidades_medida?.sigla}</span>
-            <button class="btn btn-primary btn-save-conf" data-id="${p.id}" data-nome="${p.nome}" data-sigla="${p.unidades_medida?.sigla}">
-              Salvar
-            </button>
-          </div>
-        </div>
-      `;
-    }).join("");
-
-    document.querySelectorAll(".btn-save-conf").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.id;
-        const valStr = $(`#inp-conf-${id}`).value;
-        if (valStr === "" || Number(valStr) < 0) {
-          showToast("Digite uma quantidade física válida.", "error");
-          return;
-        }
-        const qtd = Number(valStr);
-        if (!confirm(`Confirmar estoque físico de ${qtd} ${btn.dataset.sigla} para "${btn.dataset.nome}"?`)) return;
-
-        btn.disabled = true;
-        const { error } = await supabase.rpc("rpc_registrar_conferencia", {
-          p_produto_id: id,
-          p_quantidade_informada: qtd
-        });
-
-        if (error) {
-          showToast(error.message, "error");
-          btn.disabled = false;
-        } else {
-          showToast(`Conferência de ${btn.dataset.nome} salva!`, "success");
-          await fetchProdutos();
-          renderList();
-        }
-      });
-    });
-  };
-
-  $("#conf-setor-filter").addEventListener("change", renderList);
-  $("#conf-search").addEventListener("input", renderList);
-  renderList();
-}
-
-async function renderConsultaEstoque() {
-  await fetchProdutos();
-  const ativos = state.produtos.filter((p) => p.ativo);
-  $("#main-content").innerHTML = `
-    <div class="section-header"><h2>Estoque Atual</h2></div>
-    ${ativos.map((p) => {
-      const low = Number(p.quantidade_atual) < Number(p.limite_minimo);
-      const stale = isStale(p.ultima_conferencia);
-      return `
-        <div class="card ${low ? "card-low" : stale ? "card-stale" : ""}">
-          <div class="card-top">
-            <div>
-              <div class="card-title">${p.nome}</div>
-              <div class="card-meta">${p.setores?.nome} • ${p.categorias?.nome}</div>
-            </div>
-            <div style="text-align:right">
-              <strong>${p.quantidade_atual} ${p.unidades_medida?.sigla}</strong>
-              <div class="card-meta">Mín: ${p.limite_minimo}</div>
-              ${low ? `<span class="badge badge-danger">Estoque Baixo</span>` : ""}
-              ${stale ? `<span class="badge badge-warning">Desatualizado</span>` : ""}
-            </div>
-          </div>
-        </div>
-      `;
-    }).join("")}
-  `;
-}
-
-async function renderMinhasConferencias() {
-  const { data } = await supabase
-    .from("conferencias")
-    .select("*, produtos(nome, unidades_medida(sigla))")
-    .eq("usuario_id", state.user.id)
-    .order("criado_em", { ascending: false })
-    .limit(50);
-
-  $("#main-content").innerHTML = `
-    <div class="section-header"><h2>Minhas Conferências Recentes</h2></div>
-    ${(data || []).length ? data.map((c) => `
-      <div class="card">
-        <div class="card-top">
-          <div>
-            <div class="card-title">${c.produtos?.nome}</div>
-            <div class="card-meta">${fmtDate(c.criado_em)}</div>
-          </div>
-          <div style="text-align:right">
-            <span class="badge badge-neutral">Antes: ${c.quantidade_anterior}</span>
-            <span class="badge badge-success">Informado: ${c.quantidade_informada} ${c.produtos?.unidades_medida?.sigla}</span>
-          </div>
-        </div>
-      </div>
-    `).join("") : `<div class="card">Nenhuma conferência registrada ainda.</div>`}
-  `;
-}
-
-async function renderAprovacaoCompras() {
-  const { data: necessidades } = await supabase
-    .from("necessidades_compra")
-    .select("*, produtos(nome, quantidade_atual, limite_minimo, categorias(nome), unidades_medida(sigla), fornecedores(nome))")
-    .in("status", ["PENDENTE", "ADIADA", "APROVADA"])
-    .order("criado_em", { ascending: false });
-
-  const lista = necessidades || [];
-
-  $("#main-content").innerHTML = `
-    <div class="section-header">
-      <h2>Necessidades de Compra Automáticas</h2>
-    </div>
-    <p style="font-size:0.9rem;color:var(--text-muted);margin-bottom:1rem">
-      Produtos abaixo do mínimo entram aqui automaticamente. Ajuste a quantidade se desejar e aprove para liberar ao Comprador (Mercado) ou Pedidos (Fornecedor).
-    </p>
-    ${!lista.length ? `<div class="card">Nenhuma necessidade de compra aberta no momento.</div>` : ""}
-    ${lista.map((n) => {
-      const p = n.produtos;
-      const sigla = p?.unidades_medida?.sigla || "";
-      const qtdBase = n.quantidade_aprovada ?? n.quantidade_sugerida;
-      return `
-        <div class="card ${n.status === "PENDENTE" ? "card-low" : ""}">
-          <div class="card-top">
-            <div>
-              <div class="card-title">${p?.nome}</div>
-              <div class="card-meta">
-                Categoria: ${p?.categorias?.nome} • Fonte: <strong>${n.fonte}</strong>
-                ${p?.fornecedores?.nome ? `(${p.fornecedores.nome})` : ""}
-              </div>
-              <div class="card-meta">Estoque atual: ${p?.quantidade_atual} ${sigla} | Mínimo: ${p?.limite_minimo} ${sigla}</div>
-            </div>
-            <span class="badge ${n.status === "APROVADA" ? "badge-success" : n.status === "ADIADA" ? "badge-warning" : "badge-danger"}">
-              ${n.status}
-            </span>
-          </div>
-
-          <div class="inline-action" style="flex-wrap:wrap">
-            <label style="font-size:0.85rem;font-weight:700">Qtd:</label>
-            <input type="number" step="0.01" min="0.1" id="nec-qtd-${n.id}" value="${qtdBase}" />
-            <span>${sigla}</span>
-            <button class="btn btn-success btn-sm btn-nec-act" data-id="${n.id}" data-act="APROVADA">✓ Aprovar</button>
-            <button class="btn btn-gold btn-sm btn-nec-act" data-id="${n.id}" data-act="ADIADA">⏸ Adiar</button>
-            <button class="btn btn-light btn-sm btn-nec-act" data-id="${n.id}" data-act="CANCELADA">✕ Não Comprar</button>
-          </div>
-        </div>
-      `;
-    }).join("")}
-  `;
-
-  document.querySelectorAll(".btn-nec-act").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.dataset.id;
-      const status = btn.dataset.act;
-      const qtd = Number($(`#nec-qtd-${id}`).value);
-
-      if (status === "APROVADA" && qtd <= 0) {
-        showToast("Quantidade deve ser maior que zero.", "error");
-        return;
-      }
-
-      const updateData = { status, atualizado_em: new Date().toISOString() };
-      if (status === "APROVADA") {
-        updateData.quantidade_aprovada = qtd;
-        updateData.aprovado_por = state.user.id;
-      }
-
-      const { error } = await supabase.from("necessidades_compra").update(updateData).eq("id", id);
-      if (error) {
-        showToast(error.message, "error");
-      } else {
-        showToast(`Status atualizado para ${status}!`, "success");
-        renderAprovacaoCompras();
-      }
-    });
-  });
-}
-
-async function renderComprasMercado() {
-  const { data: itensAprovados, error } = await supabase
-    .from("necessidades_compra")
-    .select("*, produtos(id, nome, categorias(nome), unidades_medida(sigla))")
-    .eq("fonte", "MERCADO")
-    .eq("status", "APROVADA");
-
-  if (error) {
-    showToast("Erro ao buscar lista de compras.", "error");
+// ==================== AÇÕES DE ESTOQUE & CONFERÊNCIA ====================
+async function salvarConferenciaProduto(produto, novaQtd) {
+  const qtdNum = Number(novaQtd);
+  if (Number.isNaN(qtdNum) || qtdNum < 0) {
+    showToast("Informe uma quantidade válida (0 ou maior).", "error");
     return;
   }
 
-  const porCategoria = {};
-  (itensAprovados || []).forEach((item) => {
-    const cat = item.produtos?.categorias?.nome || "Geral";
-    if (!porCategoria[cat]) porCategoria[cat] = [];
-    porCategoria[cat].push(item);
+  const ok = await confirmAction({
+    title: "Confirmar Atualização de Estoque",
+    message: `Deseja atualizar a quantidade do item ${produto.nome} para ${qtdNum} ${produto.unidade || "un"}?`,
+    confirmLabel: "Atualizar",
+    cancelLabel: "Cancelar"
+  });
+  if (!ok) return;
+
+  const anterior = Number(produto.quantidade_atual || 0);
+  const nowIso = new Date().toISOString();
+
+  const { error: upErr } = await supabase
+    .from("produtos")
+    .update({
+      quantidade_atual: qtdNum,
+      ultima_conferencia_em: nowIso,
+      atualizado_em: nowIso
+    })
+    .eq("id", produto.id);
+
+  if (upErr) {
+    showToast(`Erro ao atualizar estoque: ${upErr.message}`, "error");
+    return;
+  }
+
+  await supabase.from("conferencias").insert({
+    produto_id: produto.id,
+    usuario_id: state.profile.id,
+    quantidade_anterior: anterior,
+    quantidade_informada: qtdNum,
+    criado_em: nowIso
   });
 
-  $("#main-content").innerHTML = `
-    <div class="section-header">
-      <h2>🛒 Lista de Compras — Supermercado</h2>
-    </div>
-    ${!(itensAprovados || []).length ? `
-      <div class="card">Nenhum item aprovado para compra no mercado no momento.</div>
-    ` : `
-      <p style="font-size:0.9rem;color:var(--text-muted);margin-bottom:1rem">
-        Marque os itens comprados e informe a quantidade real adquirida. Itens não marcados ou comprados parcialmente permanecem na lista.
-      </p>
-      ${Object.entries(porCategoria).map(([cat, itens]) => `
-        <h3 style="margin:1rem 0 0.5rem;color:var(--accent)">${cat}</h3>
-        ${itens.map((n) => {
-          const restante = Math.max(0, Number(n.quantidade_aprovada || n.quantidade_sugerida) - Number(n.quantidade_atendida || 0));
-          const sigla = n.produtos?.unidades_medida?.sigla || "";
-          return `
-            <div class="card">
-              <div class="card-top">
-                <label style="display:flex;align-items:center;gap:0.65rem;cursor:pointer;font-weight:700;font-size:1.05rem">
-                  <input type="checkbox" class="chk-mercado" data-nec="${n.id}" data-prod="${n.produtos.id}" style="width:24px;height:24px;min-height:24px" />
-                  ${n.produtos.nome}
-                </label>
-                <span class="badge badge-warning">Solicitado: ${restante} ${sigla}</span>
-              </div>
-              <div class="inline-action">
-                <span style="font-size:0.85rem">Qtd comprada:</span>
-                <input type="number" step="0.01" min="0" id="mkt-qtd-${n.id}" value="${restante}" />
-                <strong>${sigla}</strong>
-              </div>
-            </div>
-          `;
-        }).join("")}
-      `).join("")}
-
-      <div class="card" style="margin-top:1.25rem;border:2px solid var(--primary)">
-        <h3 style="margin-bottom:0.75rem">Finalizar Compra e Pagamento</h3>
-        <div class="form-group">
-          <label>Valor Total da Compra (R$)</label>
-          <input type="number" step="0.01" min="0.01" id="mkt-valor-total" placeholder="Ex: 450.00" />
-        </div>
-
-        <label style="font-size:0.88rem;font-weight:700;display:block;margin-bottom:0.4rem">Formas de Pagamento Utilizadas</label>
-        <div id="pagamentos-rows"></div>
-        <button type="button" class="btn btn-light btn-sm" id="btn-add-pag" style="margin-bottom:1rem">+ Adicionar outra forma de pagamento</button>
-
-        <button type="button" class="btn btn-success btn-block btn-lg" id="btn-confirmar-compra">
-          ✓ Confirmar Compra e Atualizar Estoque
-        </button>
-      </div>
-    `}
-  `;
-
-  if (!(itensAprovados || []).length) return;
-
-  const addPagamentoRow = () => {
-    const row = document.createElement("div");
-    row.className = "inline-action pag-row";
-    row.style.marginBottom = "0.5rem";
-    row.innerHTML = `
-      <select class="pag-forma" style="flex:2">
-        ${state.formasPagamento.filter((f) => f.ativo).map((f) => `<option value="${f.id}">${f.nome}</option>`).join("")}
-      </select>
-      <input type="number" step="0.01" min="0.01" class="pag-valor" placeholder="R$ 0,00" style="flex:1;max-width:none" />
-      <button type="button" class="btn btn-danger btn-sm btn-del-pag">✕</button>
-    `;
-    row.querySelector(".btn-del-pag").addEventListener("click", () => row.remove());
-    $("#pagamentos-rows").appendChild(row);
-  };
-
-  addPagamentoRow();
-  $("#btn-add-pag").addEventListener("click", addPagamentoRow);
-
-  $("#btn-confirmar-compra").addEventListener("click", async () => {
-    const itens = [];
-    document.querySelectorAll(".chk-mercado:checked").forEach((chk) => {
-      const necId = chk.dataset.nec;
-      const prodId = chk.dataset.prod;
-      const qtd = Number($(`#mkt-qtd-${necId}`).value);
-      if (qtd > 0) {
-        itens.push({ necessidade_id: necId, produto_id: prodId, quantidade: qtd });
-      }
-    });
-
-    if (!itens.length) {
-      showToast("Marque pelo menos um produto comprado.", "error");
-      return;
-    }
-
-    const valorTotal = Number($("#mkt-valor-total").value);
-    if (valorTotal <= 0) {
-      showToast("Informe o valor total da compra.", "error");
-      return;
-    }
-
-    const pagamentos = [];
-    let somaPag = 0;
-    document.querySelectorAll(".pag-row").forEach((r) => {
-      const formaId = r.querySelector(".pag-forma").value;
-      const val = Number(r.querySelector(".pag-valor").value);
-      if (val > 0) {
-        pagamentos.push({ forma_pagamento_id: formaId, valor: val });
-        somaPag += val;
-      }
-    });
-
-    if (Math.abs(somaPag - valorTotal) > 0.01) {
-      showToast(`A soma dos pagamentos (${fmtMoney(somaPag)}) deve ser igual ao total (${fmtMoney(valorTotal)}).`, "error");
-      return;
-    }
-
-    if (!confirm(`Confirmar compra de ${itens.length} item(ns) no valor total de ${fmtMoney(valorTotal)}?`)) return;
-
-    const btn = $("#btn-confirmar-compra");
-    btn.disabled = true;
-
-    const { error: rpcErr } = await supabase.rpc("rpc_finalizar_compra_mercado", {
-      p_itens: itens,
-      p_pagamentos: pagamentos,
-      p_valor_total: valorTotal
-    });
-
-    if (rpcErr) {
-      showToast(rpcErr.message, "error");
-      btn.disabled = false;
-    } else {
-      showToast("Compra registrada e estoque atualizado com sucesso!", "success");
-      renderComprasMercado();
-    }
+  await supabase.from("movimentacoes_estoque").insert({
+    produto_id: produto.id,
+    usuario_id: state.profile.id,
+    tipo: "CONFERENCIA",
+    quantidade: qtdNum - anterior,
+    saldo_apos: qtdNum,
+    observacao: `Conferência de ${anterior} para ${qtdNum}`,
+    criado_em: nowIso
   });
+
+  showToast(`Estoque de "${produto.nome}" atualizado para ${qtdNum}!`, "success");
+  await loadAllData();
+  renderNav();
+  renderMain();
 }
 
-async function renderMinhasCompras() {
-  const { data } = await supabase
-    .from("compras")
-    .select("*, itens_compra(quantidade_comprada, produtos(nome, unidades_medida(sigla)))")
-    .eq("comprador_id", state.user.id)
-    .order("criado_em", { ascending: false })
-    .limit(30);
+// ==================== PERFIL FUNCIONÁRIO ====================
+function renderFuncHub(container) {
+  const ativos = state.produtos.filter((p) => p.ativo !== false);
+  const desatualizados = ativos.filter(isStale).length;
+  const baixos = ativos.filter(isLowStock).length;
+  const unread = getUnreadMessagesCount();
+  const pending = getPendingDeliveries();
+  const overdue = pending.filter(isOverOneDay).length;
 
-  $("#main-content").innerHTML = `
-    <div class="section-header"><h2>Minhas Compras Realizadas</h2></div>
-    ${(data || []).length ? data.map((c) => `
-      <div class="card">
-        <div class="card-top">
-          <strong>${fmtDate(c.criado_em)}</strong>
-          <span class="badge badge-success">${fmtMoney(c.valor_total)}</span>
-        </div>
-        <ul style="padding-left:1.2rem;font-size:0.9rem;color:var(--text-muted)">
-          ${(c.itens_compra || []).map((i) => `<li>${i.quantidade_comprada} ${i.produtos?.unidades_medida?.sigla} — ${i.produtos?.nome}</li>`).join("")}
-        </ul>
-      </div>
-    `).join("") : `<div class="card">Nenhuma compra registrada ainda.</div>`}
-  `;
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: `Olá, ${state.profile.nome}!` }),
+        el("p", { class: "page-subtitle", text: "Escolha o que você precisa fazer agora" })
+      ])
+    ])
+  );
+
+  if (overdue > 0) {
+    container.append(
+      el("div", { class: "card", style: "border-left: 5px solid var(--danger); background: var(--danger-soft);" }, [
+        el("strong", { text: `⏰ Atenção: ${overdue} entrega(s) pendente(s) há mais de 1 dia!` }),
+        el("p", { class: "page-subtitle", style: "margin-top:0.25rem;", text: "Atualize o status do recebimento na aba Recebimentos." })
+      ])
+    );
+  }
+
+  const tiles = [
+    {
+      icon: "📋",
+      title: "Conferir Estoque",
+      desc: "Contar itens por subgrupo e atualizar quantidades",
+      badge: desatualizados ? `${desatualizados} desat.` : null,
+      tab: "conferir"
+    },
+    {
+      icon: "📦",
+      title: "Consultar Produtos",
+      desc: "Ver saldos, limites e itens com exclamação (!)",
+      badge: baixos ? `${baixos} baixo` : null,
+      tab: "produtos"
+    },
+    {
+      icon: "🚚",
+      title: "Recebimentos",
+      desc: "Confirmar chegada de pedidos de fornecedores",
+      badge: pending.length ? `${pending.length} pend.` : null,
+      tab: "recebimentos"
+    },
+    {
+      icon: "💬",
+      title: "Mensagens & Folgas",
+      desc: "Recados do admin, avisos e sua escala de folga",
+      badge: unread ? `${unread} nova(s)` : null,
+      tab: "mensagens"
+    },
+    {
+      icon: "🕒",
+      title: "Meu Histórico",
+      desc: "Conferências realizadas por você",
+      badge: null,
+      tab: "historico"
+    }
+  ];
+
+  const grid = el("div", { class: "hub-grid" });
+  for (const t of tiles) {
+    grid.append(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "hub-tile",
+          onClick: () => {
+            state.activeTab = t.tab;
+            renderNav();
+            renderMain();
+          }
+        },
+        [
+          t.badge ? el("span", { class: "hub-tile-badge", text: t.badge }) : null,
+          el("span", { class: "hub-tile-icon", text: t.icon }),
+          el("span", { class: "hub-tile-title", text: t.title }),
+          el("span", { class: "hub-tile-desc", text: t.desc })
+        ]
+      )
+    );
+  }
+  container.append(grid);
 }
 
-async function renderFornecedores() {
-  const [fornRes, necRes, pedRes] = await Promise.all([
-    supabase.from("fornecedores").select("*").order("nome"),
-    supabase.from("necessidades_compra")
-      .select("*, produtos(id, nome, fornecedor_id, unidades_medida(sigla))")
-      .eq("fonte", "FORNECEDOR")
-      .in("status", ["PENDENTE", "APROVADA"]),
-    supabase.from("pedidos_fornecedor")
-      .select("*, fornecedores(nome, whatsapp), itens_pedido_fornecedor(*, produtos(nome, unidades_medida(sigla)))")
-      .order("criado_em", { ascending: false })
-      .limit(30)
+function renderFuncConferir(container) {
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "Conferir Estoque" }),
+        el("p", { class: "page-subtitle", text: "Organizado por subgrupo • Itens desatualizados aparecem no topo" })
+      ])
+    ])
+  );
+
+  buildFilterBar(container, { showSort: true, defaultSort: "desatualizado" });
+
+  const list = getFilteredProdutos();
+  if (!list.length) {
+    container.append(el("div", { class: "card", text: "Nenhum produto encontrado com esses filtros." }));
+    return;
+  }
+
+  for (const p of list) {
+    const stale = isStale(p);
+    const low = isLowStock(p);
+    const inputId = `conf-${p.id}`;
+
+    const row = el("div", {
+      class: `item-row ${low ? "alert-low" : ""} ${stale ? "alert-stale" : ""}`
+    });
+
+    const badges = [
+      el("span", { class: "badge badge-info", text: getSubgrupo(p) }),
+      el("span", { class: "badge badge-neutral", text: `Atual: ${p.quantidade_atual ?? 0} ${p.unidade || "un"}` }),
+      el("span", { class: "badge badge-neutral", text: `Mín: ${p.limite_minimo ?? 0}` })
+    ];
+    if (low) badges.push(el("span", { class: "badge badge-danger", text: "Estoque Baixo" }));
+    if (stale) badges.push(el("span", { class: "badge badge-warning", text: "! Desatualizado" }));
+
+    const qtyInput = el("input", {
+      id: inputId,
+      type: "number",
+      step: "any",
+      min: "0",
+      value: p.quantidade_atual ?? 0,
+      style: "max-width: 120px;"
+    });
+
+    const saveBtn = el("button", {
+      type: "button",
+      class: "btn btn-primary btn-sm",
+      text: "Salvar",
+      onClick: () => salvarConferenciaProduto(p, qtyInput.value)
+    });
+
+    row.append(
+      el("div", { class: "item-top" }, [
+        el("div", {}, [
+          el("strong", { text: p.nome }),
+          el("div", { class: "page-subtitle", text: `Última conferência: ${formatDateTime(p.ultima_conferencia_em)}` })
+        ]),
+        el("div", { style: "display:flex; gap:0.35rem; flex-wrap:wrap; align-items:center;" }, badges)
+      ]),
+      el("div", { style: "display:flex; gap:0.5rem; align-items:center; justify-content:flex-end;" }, [
+        el("span", { class: "page-subtitle", text: "Nova qtd:" }),
+        qtyInput,
+        saveBtn
+      ])
+    );
+
+    container.append(row);
+  }
+}
+
+function renderFuncProdutos(container) {
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "Consultar Produtos" }),
+        el("p", { class: "page-subtitle", text: "Itens com (!) estão com conferência desatualizada" })
+      ])
+    ])
+  );
+
+  buildFilterBar(container, { showSort: true, defaultSort: "desatualizado" });
+
+  const list = getFilteredProdutos();
+  if (!list.length) {
+    container.append(el("div", { class: "card", text: "Nenhum produto encontrado." }));
+    return;
+  }
+
+  for (const p of list) {
+    const stale = isStale(p);
+    const low = isLowStock(p);
+
+    container.append(
+      el("div", { class: `item-row ${low ? "alert-low" : ""} ${stale ? "alert-stale" : ""}` }, [
+        el("div", { class: "item-top" }, [
+          el("div", { style: "display:flex; align-items:center; gap:0.45rem;" }, [
+            stale ? el("span", { class: "excl-mark", title: "Conferência desatualizada", text: "!" }) : null,
+            el("strong", { text: p.nome })
+          ]),
+          el("div", { style: "display:flex; gap:0.35rem; flex-wrap:wrap;" }, [
+            el("span", { class: "badge badge-info", text: getSubgrupo(p) }),
+            el("span", { class: "badge badge-neutral", text: `Saldo: ${p.quantidade_atual ?? 0} ${p.unidade || "un"}` }),
+            low ? el("span", { class: "badge badge-danger", text: "Abaixo do mínimo" }) : null
+          ])
+        ])
+      ])
+    );
+  }
+}
+
+async function marcarMensagemLida(msgId) {
+  await supabase.from("mensagens_equipe").update({ lida: true, lida_em: new Date().toISOString() }).eq("id", msgId);
+  await loadAllData();
+  renderNav();
+  renderMain();
+}
+
+function renderFuncMensagens(container) {
+  const uid = state.profile.id;
+  const minhasMensagens = state.mensagens.filter((m) => !m.destinatario_id || m.destinatario_id === uid);
+  const minhasFolgas = state.escalas.filter((f) => f.usuario_id === uid);
+
+  container.append(el("h2", { class: "page-title", style: "margin-bottom:0.85rem;", text: "Mensagens, Avisos e Escala de Folgas" }));
+
+  // Escala de folgas do funcionário
+  const folgaCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "📅 Minhas Folgas Programadas" })
+  ]);
+  if (!minhasFolgas.length) {
+    folgaCard.append(el("p", { class: "page-subtitle", text: "Nenhuma folga registrada no momento." }));
+  } else {
+    for (const f of minhasFolgas) {
+      folgaCard.append(
+        el("div", { class: "item-row" }, [
+          el("strong", { text: `Folga: ${formatDateBR(f.data_folga)}` }),
+          f.observacao ? el("span", { class: "page-subtitle", text: f.observacao }) : null
+        ])
+      );
+    }
+  }
+  container.append(folgaCard);
+
+  // Mensagens específicas e avisos
+  const msgCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "💬 Mensagens e Avisos do Administrador" })
   ]);
 
-  state.fornecedores = fornRes.data || [];
-  const necessidadesForn = necRes.data || [];
-  const pedidos = pedRes.data || [];
+  if (!minhasMensagens.length) {
+    msgCard.append(el("p", { class: "page-subtitle", text: "Nenhuma mensagem recebida ainda." }));
+  } else {
+    for (const m of minhasMensagens) {
+      const isDirect = Boolean(m.destinatario_id);
+      const row = el("div", {
+        class: "item-row",
+        style: !m.lida ? "border-left: 5px solid var(--primary); background: var(--primary-soft);" : ""
+      });
 
-  $("#main-content").innerHTML = `
-    <div class="section-header">
-      <h2>🚚 Fornecedores & Pedidos</h2>
-      <button class="btn btn-primary btn-sm" id="btn-novo-forn">+ Novo Fornecedor</button>
-    </div>
+      const top = el("div", { class: "item-top" }, [
+        el("div", {}, [
+          el("strong", { text: m.titulo }),
+          el("div", { class: "page-subtitle", text: formatDateTime(m.criado_em) })
+        ]),
+        el("div", { style: "display:flex; gap:0.35rem; align-items:center;" }, [
+          el("span", {
+            class: `badge ${isDirect ? "badge-info" : "badge-warning"}`,
+            text: isDirect ? "Direta para você" : "Aviso Geral"
+          }),
+          !m.lida ? el("span", { class: "badge badge-danger", text: "Nova" }) : el("span", { class: "badge badge-neutral", text: "Lida" })
+        ])
+      ]);
 
-    <h3 style="margin:1rem 0 0.5rem">1. Gerar Pedido por Fornecedor (WhatsApp)</h3>
-    ${state.fornecedores.filter((f) => f.ativo).map((f) => {
-      const itensForn = necessidadesForn.filter((n) => n.produtos?.fornecedor_id === f.id);
-      return `
-        <div class="card">
-          <div class="card-top">
-            <div>
-              <div class="card-title">${f.nome}</div>
-              <div class="card-meta">WhatsApp: ${f.whatsapp} • ${f.produtos_fornecidos || ""}</div>
-            </div>
-            <button class="btn btn-light btn-sm btn-edit-forn" data-id="${f.id}">Editar</button>
-          </div>
-          ${itensForn.length ? `
-            <div style="background:#fffbeb;padding:0.75rem;border-radius:8px;margin-top:0.5rem">
-              <strong style="font-size:0.85rem;color:var(--accent)">Itens abaixo do mínimo:</strong>
-              ${itensForn.map((n) => {
-                const qtd = n.quantidade_aprovada ?? n.quantidade_sugerida;
-                const sigla = n.produtos?.unidades_medida?.sigla;
-                return `
-                  <div class="inline-action">
-                    <input type="checkbox" class="chk-forn-${f.id}" data-nec="${n.id}" data-prod="${n.produtos.id}" data-nome="${n.produtos.nome}" data-sigla="${sigla}" checked style="width:20px;height:20px;min-height:20px" />
-                    <span style="flex:1">${n.produtos.nome}</span>
-                    <input type="number" step="0.01" id="fqtd-${n.id}" value="${qtd}" style="max-width:90px" />
-                    <span>${sigla}</span>
-                  </div>
-                `;
-              }).join("")}
-              <button class="btn btn-success btn-block btn-gerar-wpp" data-forn="${f.id}" style="margin-top:0.75rem">
-                📲 Registrar Pedido e Abrir WhatsApp
-              </button>
-            </div>
-          ` : `<p class="card-meta" style="margin-top:0.4rem">Nenhuma necessidade pendente para este fornecedor.</p>`}
-        </div>
-      `;
-    }).join("")}
+      const body = el("p", { style: "font-size:0.9rem;", text: m.conteudo });
+      row.append(top, body);
 
-    <h3 style="margin:1.5rem 0 0.5rem">2. Acompanhamento e Recebimento de Pedidos</h3>
-    ${pedidos.map((ped) => `
-      <div class="card ${ped.status !== "RECEBIDO" && ped.status !== "CANCELADO" ? "card-stale" : ""}">
-        <div class="card-top">
-          <div>
-            <div class="card-title">${ped.fornecedores?.nome}</div>
-            <div class="card-meta">Criado em: ${fmtDate(ped.criado_em)}</div>
-          </div>
-          <span class="badge ${ped.status === "RECEBIDO" ? "badge-success" : "badge-warning"}">${ped.status}</span>
-        </div>
-        <ul style="padding-left:1.2rem;font-size:0.9rem;margin:0.5rem 0">
-          ${(ped.itens_pedido_fornecedor || []).map((i) => `
-            <li>${i.produtos?.nome}: Solicitado <strong>${i.quantidade_solicitada}</strong> | Recebido <strong>${i.quantidade_recebida}</strong> ${i.produtos?.unidades_medida?.sigla}</li>
-          `).join("")}
-        </ul>
-        ${ped.status !== "RECEBIDO" && ped.status !== "CANCELADO" ? `
-          <div class="inline-action" style="flex-wrap:wrap">
-            <button class="btn btn-success btn-sm btn-receber-ped" data-ped="${ped.id}">✓ Confirmar Recebimento</button>
-            <button class="btn btn-light btn-sm btn-status-ped" data-ped="${ped.id}" data-st="AGUARDANDO_ENTREGA">Marcar Aguardando Entrega</button>
-            <button class="btn btn-danger btn-sm btn-status-ped" data-ped="${ped.id}" data-st="CANCELADO">Cancelar</button>
-          </div>
-        ` : ""}
-      </div>
-    `).join("")}
-  `;
+      if (!m.lida) {
+        row.append(
+          el("button", {
+            type: "button",
+            class: "btn btn-outline btn-sm",
+            style: "align-self:flex-start;",
+            text: "Marcar como lida",
+            onClick: () => marcarMensagemLida(m.id)
+          })
+        );
+      }
+      msgCard.append(row);
+    }
+  }
 
-  $("#btn-novo-forn").addEventListener("click", () => openFornecedorModal());
-  document.querySelectorAll(".btn-edit-forn").forEach((b) => {
-    b.addEventListener("click", () => {
-      const f = state.fornecedores.find((x) => x.id === b.dataset.id);
-      openFornecedorModal(f);
+  container.append(msgCard);
+}
+
+function renderFuncHistorico(container) {
+  const prodMap = Object.fromEntries(state.produtos.map((p) => [p.id, p]));
+  const mine = state.conferencias.filter((c) => c.usuario_id === state.profile.id).slice(0, 50);
+
+  container.append(el("h2", { class: "page-title", style: "margin-bottom:0.85rem;", text: "Meu Histórico de Conferências" }));
+
+  if (!mine.length) {
+    container.append(el("div", { class: "card", text: "Você ainda não registrou conferências." }));
+    return;
+  }
+
+  const card = el("div", { class: "card table-wrap" });
+  const rows = mine.map((c) =>
+    el("tr", {}, [
+      el("td", { text: formatDateTime(c.criado_em) }),
+      el("td", { text: prodMap[c.produto_id]?.nome || "Item" }),
+      el("td", { text: `${c.quantidade_anterior ?? 0}` }),
+      el("td", { html: `<strong>${c.quantidade_informada ?? 0}</strong>` })
+    ])
+  );
+
+  card.append(
+    el("table", {}, [
+      el("thead", {}, [
+        el("tr", {}, [
+          el("th", { text: "Data/Hora" }),
+          el("th", { text: "Produto" }),
+          el("th", { text: "Anterior" }),
+          el("th", { text: "Informada" })
+        ])
+      ]),
+      el("tbody", {}, rows)
+    ])
+  );
+  container.append(card);
+}
+
+// ==================== RECEBIMENTO DE ENTREGAS (> 1 DIA COBRA ATUALIZAÇÃO) ====================
+async function abrirModalRecebimento(pedido) {
+  const forn = state.fornecedores.find((f) => f.id === pedido.fornecedor_id);
+  openModal(`Confirmar Recebimento — ${forn?.nome || "Fornecedor"}`, (body) => {
+    const cobradoInput = el("input", { type: "number", step: "0.01", min: "0", value: pedido.valor_total || "0" });
+    const pagoInput = el("input", { type: "number", step: "0.01", min: "0", value: pedido.valor_pago || "0" });
+    const obsInput = el("input", { type: "text", placeholder: "Ex: Tudo certo / Faltou 2 caixas" });
+
+    const btnConfirm = el("button", {
+      type: "button",
+      class: "btn btn-success btn-block",
+      text: "✓ Confirmar Entrega e Atualizar Estoque",
+      onClick: async () => {
+        const { error } = await supabase.rpc("confirmar_recebimento_pedido_v2", {
+          p_pedido_id: pedido.id,
+          p_valor_cobrado: Number(cobradoInput.value || 0),
+          p_valor_pago_agora: Number(pagoInput.value || 0),
+          p_observacao: obsInput.value.trim() || null
+        });
+
+        if (error) {
+          showToast(`Erro ao confirmar recebimento: ${error.message}`, "error");
+          return;
+        }
+        closeModal();
+        showToast("Recebimento confirmado e estoque atualizado!", "success");
+        await loadAllData();
+        renderNav();
+        renderMain();
+      }
     });
+
+    body.append(
+      el("div", { class: "form-group" }, [el("label", { text: "Valor Total Cobrado (R$)" }), cobradoInput]),
+      el("div", { class: "form-group" }, [el("label", { text: "Valor Pago Agora (R$)" }), pagoInput]),
+      el("div", { class: "form-group" }, [el("label", { text: "Observação da Entrega" }), obsInput]),
+      btnConfirm
+    );
+  });
+}
+
+function renderRecebimentos(container) {
+  const pending = getPendingDeliveries();
+  const fornMap = Object.fromEntries(state.fornecedores.map((f) => [f.id, f]));
+
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "Recebimento de Entregas" }),
+        el("p", { class: "page-subtitle", text: "Pedidos com mais de 1 dia exigem atualização de recebimento" })
+      ])
+    ])
+  );
+
+  if (!pending.length) {
+    container.append(el("div", { class: "card", text: "Não há entregas pendentes no momento." }));
+    return;
+  }
+
+  for (const ped of pending) {
+    const overdue = isOverOneDay(ped);
+    const forn = fornMap[ped.fornecedor_id];
+
+    container.append(
+      el("div", { class: `item-row ${overdue ? "alert-low" : ""}` }, [
+        el("div", { class: "item-top" }, [
+          el("div", {}, [
+            el("strong", { text: forn?.nome || "Fornecedor" }),
+            el("div", { class: "page-subtitle", text: `Solicitado em: ${formatDateTime(ped.data_solicitacao || ped.criado_em)}` })
+          ]),
+          el("div", { style: "display:flex; gap:0.35rem; align-items:center;" }, [
+            overdue ? el("span", { class: "badge badge-danger", text: "⏰ +1 DIA — Atualizar recebimento!" }) : null,
+            el("span", { class: "badge badge-warning", text: ped.status || "SOLICITADO" })
+          ])
+        ]),
+        el("div", { style: "display:flex; justify-content:flex-end;" }, [
+          el("button", {
+            type: "button",
+            class: "btn btn-success btn-sm",
+            text: "✓ Confirmar Recebimento",
+            onClick: () => abrirModalRecebimento(ped)
+          })
+        ])
+      ])
+    );
+  }
+}
+
+// ==================== PERFIL COMPRADOR ====================
+function renderCompradorHub(container) {
+  const lowItems = state.produtos.filter((p) => p.ativo !== false && isLowStock(p));
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: `Olá, ${state.profile.nome}!` }),
+        el("p", { class: "page-subtitle", text: "Lista automática ativa — itens abaixo do mínimo entram direto" })
+      ])
+    ])
+  );
+
+  const grid = el("div", { class: "hub-grid" }, [
+    el(
+      "button",
+      {
+        type: "button",
+        class: "hub-tile",
+        onClick: () => {
+          state.activeTab = "lista_mercado";
+          renderNav();
+          renderMain();
+        }
+      },
+      [
+        lowItems.length ? el("span", { class: "hub-tile-badge", text: `${lowItems.length} itens` }) : null,
+        el("span", { class: "hub-tile-icon", text: "🛒" }),
+        el("span", { class: "hub-tile-title", text: "Lista de Mercado" }),
+        el("span", { class: "hub-tile-desc", text: "Itens abaixo do limite mínimo enviados automaticamente" })
+      ]
+    ),
+    el(
+      "button",
+      {
+        type: "button",
+        class: "hub-tile",
+        onClick: () => {
+          state.activeTab = "consultar_compra";
+          renderNav();
+          renderMain();
+        }
+      },
+      [
+        el("span", { class: "hub-tile-icon", text: "🔎" }),
+        el("span", { class: "hub-tile-title", text: "Consultar Produtos" }),
+        el("span", { class: "hub-tile-desc", text: "Adicionar itens mesmo com estoque disponível" })
+      ]
+    ),
+    el(
+      "button",
+      {
+        type: "button",
+        class: "hub-tile",
+        onClick: () => {
+          state.activeTab = "compras_feitas";
+          renderNav();
+          renderMain();
+        }
+      },
+      [
+        el("span", { class: "hub-tile-icon", text: "✅" }),
+        el("span", { class: "hub-tile-title", text: "Compras Feitas" }),
+        el("span", { class: "hub-tile-desc", text: "Histórico de compras e locais utilizados" })
+      ]
+    )
+  ]);
+
+  container.append(grid);
+}
+
+function getFilteredLocais() {
+  const q = state.filters.localSearch.trim().toLowerCase();
+  const sort = state.filters.localSort;
+  let list = state.locaisCompra.filter((l) => l.ativo !== false);
+  if (q) {
+    list = list.filter((l) => (l.nome || "").toLowerCase().includes(q));
+  }
+  list.sort((a, b) => {
+    if (sort === "frequencia") {
+      const diff = Number(b.frequencia_uso || 0) - Number(a.frequencia_uso || 0);
+      if (diff !== 0) return diff;
+    }
+    return (a.nome || "").localeCompare(b.nome || "", "pt-BR");
+  });
+  return list;
+}
+
+async function adicionarNovoLocalCompra(nome) {
+  const clean = (nome || "").trim();
+  if (!clean) {
+    showToast("Digite o nome do local de compra.", "error");
+    return null;
+  }
+  const { data, error } = await supabase
+    .from("locais_compra")
+    .insert({ nome: clean, frequencia_uso: 1 })
+    .select()
+    .maybeSingle();
+
+  if (error) {
+    showToast(`Erro ao adicionar local: ${error.message}`, "error");
+    return null;
+  }
+  showToast(`Local "${clean}" adicionado!`, "success");
+  await loadAllData();
+  return data;
+}
+
+function renderCompradorLista(container, { onlyLow }) {
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", {
+          class: "page-title",
+          text: onlyLow ? "Lista de Mercado (Automática)" : "Consultar Produtos para Compra"
+        }),
+        el("p", {
+          class: "page-subtitle",
+          text: onlyLow
+            ? "Itens abaixo do limite mínimo entram automaticamente sem aprovação"
+            : "Selecione qualquer produto para incluir na compra mesmo tendo saldo"
+        })
+      ])
+    ])
+  );
+
+  buildFilterBar(container, { showSort: false, defaultSort: "alfabetica" });
+
+  const items = getFilteredProdutos({ onlyLow });
+
+  // Card de Local da Compra + Filtros (Nome, Pesquisa, Frequência)
+  const localCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "📍 Local da Compra" })
+  ]);
+
+  const localFilterRow = el("div", { class: "filter-bar" }, [
+    el("input", {
+      type: "search",
+      placeholder: "Pesquisar local...",
+      value: state.filters.localSearch,
+      onInput: (e) => {
+        state.filters.localSearch = e.target.value;
+        renderMain();
+      }
+    }),
+    el("select", {
+      onChange: (e) => {
+        state.filters.localSort = e.target.value;
+        renderMain();
+      }
+    }, [
+      el("option", { value: "frequencia", text: "Ordenar locais: Mais usados (Frequência)", selected: state.filters.localSort === "frequencia" }),
+      el("option", { value: "nome", text: "Ordenar locais: Nome (A–Z)", selected: state.filters.localSort === "nome" })
+    ])
+  ]);
+
+  const locaisFiltrados = getFilteredLocais();
+  const localSelect = el("select", { id: "compra-local-select" }, [
+    el("option", { value: "", text: "Selecione onde a compra foi feita..." }),
+    ...locaisFiltrados.map((l) =>
+      el("option", {
+        value: l.id,
+        "data-nome": l.nome,
+        text: `${l.nome} (${l.frequencia_uso || 0}x)`
+      })
+    )
+  ]);
+
+  const newLocalInput = el("input", { type: "text", placeholder: "Novo local (ex: Assaí, Atacadão...)" });
+  const btnAddLocal = el("button", {
+    type: "button",
+    class: "btn btn-outline btn-sm",
+    text: "+ Adicionar Local",
+    onClick: async () => {
+      const created = await adicionarNovoLocalCompra(newLocalInput.value);
+      if (created) {
+        newLocalInput.value = "";
+        renderMain();
+      }
+    }
   });
 
-  document.querySelectorAll(".btn-gerar-wpp").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const fornId = btn.dataset.forn;
-      const forn = state.fornecedores.find((f) => f.id === fornId);
-      const selecionados = [];
+  localCard.append(
+    localFilterRow,
+    el("div", { class: "form-group" }, [el("label", { text: "Local selecionado" }), localSelect]),
+    el("div", { style: "display:flex; gap:0.5rem; align-items:center;" }, [newLocalInput, btnAddLocal])
+  );
+  container.append(localCard);
 
-      document.querySelectorAll(`.chk-forn-${fornId}:checked`).forEach((chk) => {
-        const necId = chk.dataset.nec;
-        const qtd = Number($(`#fqtd-${necId}`).value);
-        if (qtd > 0) {
-          selecionados.push({
-            necessidade_id: necId,
-            produto_id: chk.dataset.prod,
-            nome: chk.dataset.nome,
-            sigla: chk.dataset.sigla,
-            quantidade_solicitada: qtd
-          });
+  // Lista de itens
+  if (!items.length) {
+    container.append(el("div", { class: "card", text: "Nenhum produto nesta lista no momento." }));
+  } else {
+    for (const p of items) {
+      const deficit = Math.max(Number(p.limite_minimo || 0) - Number(p.quantidade_atual || 0), 1);
+      const entry = state.compraCart[p.id] || {
+        checked: onlyLow,
+        qty: onlyLow ? deficit : 1,
+        unitPrice: 0
+      };
+      state.compraCart[p.id] = entry;
+
+      const chk = el("input", {
+        type: "checkbox",
+        checked: entry.checked,
+        style: "width:auto; transform:scale(1.25);",
+        onChange: (e) => {
+          entry.checked = e.target.checked;
         }
       });
 
-      if (!selecionados.length) {
-        showToast("Selecione pelo menos um produto.", "error");
-        return;
-      }
+      const qtyInput = el("input", {
+        type: "number",
+        step: "any",
+        min: "0",
+        value: entry.qty,
+        placeholder: "Qtd",
+        style: "max-width:95px;",
+        onInput: (e) => {
+          entry.qty = Number(e.target.value || 0);
+        }
+      });
 
-      const { data: ped, error } = await supabase
-        .from("pedidos_fornecedor")
-        .insert({ fornecedor_id: fornId, status: "SOLICITADO", criado_por: state.user.id })
-        .select()
-        .single();
+      const priceInput = el("input", {
+        type: "number",
+        step: "0.01",
+        min: "0",
+        value: entry.unitPrice || "",
+        placeholder: "R$ item",
+        style: "max-width:110px;",
+        onInput: (e) => {
+          entry.unitPrice = Number(e.target.value || 0);
+        }
+      });
 
-      if (error) {
-        showToast(error.message, "error");
-        return;
-      }
-
-      await supabase.from("itens_pedido_fornecedor").insert(
-        selecionados.map((s) => ({
-          pedido_id: ped.id,
-          produto_id: s.produto_id,
-          necessidade_id: s.necessidade_id,
-          quantidade_solicitada: s.quantidade_solicitada
-        }))
+      container.append(
+        el("div", { class: `item-row ${isLowStock(p) ? "alert-low" : ""}` }, [
+          el("div", { class: "item-top" }, [
+            el("div", { style: "display:flex; align-items:center; gap:0.55rem;" }, [
+              chk,
+              el("div", {}, [
+                el("strong", { text: p.nome }),
+                el("div", { class: "page-subtitle", text: `Saldo atual: ${p.quantidade_atual ?? 0} • Mínimo: ${p.limite_minimo ?? 0} (${p.unidade || "un"})` })
+              ])
+            ]),
+            el("span", { class: "badge badge-info", text: getSubgrupo(p) })
+          ]),
+          el("div", { style: "display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; justify-content:flex-end;" }, [
+            el("span", { class: "page-subtitle", text: "Qtd:" }),
+            qtyInput,
+            el("span", { class: "page-subtitle", text: "Valor (R$):" }),
+            priceInput
+          ])
+        ])
       );
+    }
+  }
 
-      for (const s of selecionados) {
-        await supabase.from("necessidades_compra")
-          .update({ status: "APROVADA", quantidade_aprovada: s.quantidade_solicitada, aprovado_por: state.user.id })
-          .eq("id", s.necessidade_id);
+  // Finalização e Pagamento Múltiplo
+  const finCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "💳 Finalizar Compra e Pagamento" })]);
+  const totalInput = el("input", { type: "number", step: "0.01", min: "0", placeholder: "0.00" });
+  const pgtoSelect = el("select", {}, [
+    el("option", { value: "", text: "Forma de pagamento principal..." }),
+    ...state.formasPagamento.map((fp) => el("option", { value: fp.nome, text: fp.nome })),
+    el("option", { value: "PIX", text: "PIX" }),
+    el("option", { value: "Dinheiro", text: "Dinheiro" }),
+    el("option", { value: "Cartão de Crédito", text: "Cartão de Crédito" }),
+    el("option", { value: "Cartão de Débito", text: "Cartão de Débito" })
+  ]);
+
+  const btnFinalizar = el("button", {
+    type: "button",
+    class: "btn btn-success btn-block btn-lg",
+    text: "✓ Confirmar Compra e Atualizar Estoque",
+    onClick: async () => {
+      const selectedItems = state.produtos
+        .filter((p) => state.compraCart[p.id]?.checked && Number(state.compraCart[p.id]?.qty || 0) > 0)
+        .map((p) => ({
+          produto: p,
+          qty: Number(state.compraCart[p.id].qty),
+          unitPrice: Number(state.compraCart[p.id].unitPrice || 0)
+        }));
+
+      if (!selectedItems.length) {
+        showToast("Marque ao menos um item com quantidade maior que zero.", "error");
+        return;
       }
 
-      const linhas = selecionados.map((s) => `- ${s.quantidade_solicitada} ${s.sigla} de ${s.nome}`).join("\n");
-      const texto = `${forn.mensagem_padrao}\n${linhas}\n\nPoderia confirmar a disponibilidade e a previsão de entrega?`;
-      const fone = forn.whatsapp.replace(/\D/g, "");
-      window.open(`https://wa.me/${fone}?text=${encodeURIComponent(texto)}`, "_blank");
+      const localEl = $("#compra-local-select");
+      const localId = localEl?.value || null;
+      const localNome = localEl?.selectedOptions?.[0]?.getAttribute("data-nome") || null;
 
-      showToast("Pedido registrado! Estoque será atualizado ao confirmar o recebimento.", "success");
-      renderFornecedores();
-    });
-  });
+      const calcSum = selectedItems.reduce((acc, it) => acc + (it.unitPrice > 0 ? it.unitPrice : 0), 0);
+      const valorTotal = Number(totalInput.value || calcSum || 0);
 
-  document.querySelectorAll(".btn-status-ped").forEach((b) => {
-    b.addEventListener("click", async () => {
-      await supabase.from("pedidos_fornecedor").update({ status: b.dataset.st }).eq("id", b.dataset.ped);
-      renderFornecedores();
-    });
-  });
+      const ok = await confirmAction({
+        title: "Confirmar Compra",
+        message: `Deseja confirmar a compra de ${selectedItems.length} item(ns) no valor de ${formatMoney(valorTotal)}?`,
+        confirmLabel: "Confirmar Compra"
+      });
+      if (!ok) return;
 
-  document.querySelectorAll(".btn-receber-ped").forEach((b) => {
-    b.addEventListener("click", () => {
-      const ped = pedidos.find((p) => p.id === b.dataset.ped);
-      openRecebimentoModal(ped);
-    });
-  });
-}
+      const { data: compraCriada, error: cErr } = await supabase
+        .from("compras")
+        .insert({
+          comprador_id: state.profile.id,
+          valor_total: valorTotal,
+          forma_pagamento: pgtoSelect.value || "PIX",
+          local_compra_id: localId || null,
+          local_compra_nome: localNome,
+          criado_em: new Date().toISOString()
+        })
+        .select()
+        .maybeSingle();
 
-function openFornecedorModal(f = null) {
-  openModal(f ? "Editar Fornecedor" : "Novo Fornecedor", `
-    <form id="form-forn">
-      <div class="form-group"><label>Nome</label><input id="fn-nome" value="${f?.nome || ""}" required /></div>
-      <div class="form-group"><label>WhatsApp (com DDD, ex: 5573999990000)</label><input id="fn-wpp" value="${f?.whatsapp || ""}" required /></div>
-      <div class="form-group"><label>Produtos Fornecidos</label><input id="fn-prods" value="${f?.produtos_fornecidos || ""}" /></div>
-      <div class="form-group"><label>Mensagem Padrão</label><textarea id="fn-msg" rows="2">${f?.mensagem_padrao || "Olá! Gostaria de fazer um pedido para a Pastelaria do Tiozinho:"}</textarea></div>
-      <div class="form-group"><label>Observações</label><textarea id="fn-obs" rows="2">${f?.observacoes || ""}</textarea></div>
-      <button type="submit" class="btn btn-primary btn-block">Salvar Fornecedor</button>
-    </form>
-  `);
+      if (cErr) {
+        showToast(`Erro ao salvar compra: ${cErr.message}`, "error");
+        return;
+      }
 
-  $("#form-forn").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const payload = {
-      nome: $("#fn-nome").value.trim(),
-      whatsapp: $("#fn-wpp").value.trim(),
-      produtos_fornecidos: $("#fn-prods").value.trim(),
-      mensagem_padrao: $("#fn-msg").value.trim(),
-      observacoes: $("#fn-obs").value.trim()
-    };
-    const res = f
-      ? await supabase.from("fornecedores").update(payload).eq("id", f.id)
-      : await supabase.from("fornecedores").insert(payload);
+      for (const it of selectedItems) {
+        const novoSaldo = Number(it.produto.quantidade_atual || 0) + it.qty;
+        await supabase
+          .from("produtos")
+          .update({ quantidade_atual: novoSaldo, atualizado_em: new Date().toISOString() })
+          .eq("id", it.produto.id);
 
-    if (res.error) showToast(res.error.message, "error");
-    else {
-      showToast("Fornecedor salvo!", "success");
-      closeModal();
-      renderFornecedores();
+        if (compraCriada?.id) {
+          await supabase.from("itens_compra").insert({
+            compra_id: compraCriada.id,
+            produto_id: it.produto.id,
+            quantidade: it.qty,
+            valor_unitario: it.unitPrice,
+            subtotal: it.unitPrice || 0
+          });
+        }
+      }
+
+      if (localId) {
+        const localObj = state.locaisCompra.find((l) => l.id === localId);
+        await supabase
+          .from("locais_compra")
+          .update({ frequencia_uso: Number(localObj?.frequencia_uso || 0) + 1 })
+          .eq("id", localId);
+      }
+
+      state.compraCart = {};
+      showToast("Compra registrada e estoque atualizado!", "success");
+      await loadAllData();
+      renderNav();
+      renderMain();
     }
   });
+
+  finCard.append(
+    el("div", { class: "grid-2" }, [
+      el("div", { class: "form-group" }, [el("label", { text: "Valor Total da Compra (R$)" }), totalInput]),
+      el("div", { class: "form-group" }, [el("label", { text: "Forma de Pagamento" }), pgtoSelect])
+    ]),
+    btnFinalizar
+  );
+  container.append(finCard);
 }
 
-function openRecebimentoModal(ped) {
-  openModal(`Receber Pedido — ${ped.fornecedores?.nome}`, `
-    <form id="form-rec-ped">
-      <p style="font-size:0.85rem;color:var(--text-muted);margin-bottom:0.75rem">
-        Informe as quantidades efetivamente entregues (permite recebimento parcial).
-      </p>
-      ${ped.itens_pedido_fornecedor.map((i) => {
-        const falta = Math.max(0, Number(i.quantidade_solicitada) - Number(i.quantidade_recebida));
-        return `
-          <div class="form-group">
-            <label>${i.produtos?.nome} (Falta receber: ${falta} ${i.produtos?.unidades_medida?.sigla})</label>
-            <input type="number" step="0.01" min="0" class="rec-qtd" data-item="${i.id}" data-prod="${i.produto_id}" data-nec="${i.necessidade_id || ""}" value="${falta}" />
-          </div>
-        `;
-      }).join("")}
-      <div class="form-group">
-        <label>Valor Pago neste Recebimento (R$)</label>
-        <input type="number" step="0.01" min="0" id="rec-valor" value="0" required />
-      </div>
-      <div class="form-group">
-        <label>Forma de Pagamento</label>
-        <select id="rec-forma">
-          ${state.formasPagamento.filter((f) => f.ativo).map((f) => `<option value="${f.id}">${f.nome}</option>`).join("")}
-        </select>
-      </div>
-      <button type="submit" class="btn btn-success btn-block">Confirmar Entrada no Estoque</button>
-    </form>
-  `);
+function renderCompradorHistorico(container) {
+  const minhas = state.compras.filter((c) => c.comprador_id === state.profile.id);
+  container.append(el("h2", { class: "page-title", style: "margin-bottom:0.85rem;", text: "Compras Feitas" }));
 
-  $("#form-rec-ped").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const itens = [];
-    document.querySelectorAll(".rec-qtd").forEach((inp) => {
-      const q = Number(inp.value);
-      if (q > 0) {
-        itens.push({
-          item_pedido_id: inp.dataset.item,
-          produto_id: inp.dataset.prod,
-          necessidade_id: inp.dataset.nec,
-          quantidade_recebida: q
+  if (!minhas.length) {
+    container.append(el("div", { class: "card", text: "Nenhuma compra registrada ainda." }));
+    return;
+  }
+
+  for (const c of minhas) {
+    container.append(
+      el("div", { class: "item-row" }, [
+        el("div", { class: "item-top" }, [
+          el("div", {}, [
+            el("strong", { text: formatMoney(c.valor_total) }),
+            el("div", { class: "page-subtitle", text: `${formatDateTime(c.criado_em)} • Local: ${c.local_compra_nome || "Não informado"}` })
+          ]),
+          el("span", { class: "badge badge-success", text: c.forma_pagamento || "Pago" })
+        ])
+      ])
+    );
+  }
+}
+
+// ==================== PERFIL ADMINISTRADOR ====================
+function renderAdminHub(container) {
+  const ativos = state.produtos.filter((p) => p.ativo !== false);
+  const baixos = ativos.filter(isLowStock);
+  const desatualizados = ativos.filter(isStale);
+  const pendingDeliveries = getPendingDeliveries();
+  const overdueDeliveries = pendingDeliveries.filter(isOverOneDay);
+  const dividaFornecedores = state.fornecedores.reduce((acc, f) => acc + Number(f.saldo_devedor || 0), 0);
+
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "Painel do Administrador" }),
+        el("p", { class: "page-subtitle", text: "Visão geral da Pastelaria do Tiozinho" })
+      ])
+    ])
+  );
+
+  if (overdueDeliveries.length > 0) {
+    container.append(
+      el("div", { class: "card", style: "border-left: 5px solid var(--danger); background: var(--danger-soft);" }, [
+        el("strong", { text: `⏰ ${overdueDeliveries.length} pedido(s) a fornecedor há mais de 1 dia sem confirmação de recebimento!` }),
+        el("div", { style: "margin-top:0.5rem;" }, [
+          el("button", {
+            type: "button",
+            class: "btn btn-danger btn-sm",
+            text: "Ver Pedidos Atrasados",
+            onClick: () => {
+              state.activeTab = "fornecedores";
+              renderNav();
+              renderMain();
+            }
+          })
+        ])
+      ])
+    );
+  }
+
+  container.append(
+    el("div", { class: "stats-grid" }, [
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Produtos Ativos" }), el("div", { class: "stat-value", text: String(ativos.length) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Abaixo do Mínimo" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: String(baixos.length) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Desatualizados (!)" }), el("div", { class: "stat-value", style: "color:var(--warning);", text: String(desatualizados.length) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "A Pagar Fornecedores" }), el("div", { class: "stat-value", text: formatMoney(dividaFornecedores) })])
+    ])
+  );
+
+  const lowCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "🚨 Itens Abaixo do Limite Mínimo (Na Lista Automática)" })]);
+  if (!baixos.length) {
+    lowCard.append(el("p", { class: "page-subtitle", text: "Todos os itens estão acima ou no limite mínimo." }));
+  } else {
+    for (const p of baixos) {
+      lowCard.append(
+        el("div", { class: "item-row alert-low" }, [
+          el("div", { class: "item-top" }, [
+            el("strong", { text: p.nome }),
+            el("span", { class: "badge badge-danger", text: `Atual: ${p.quantidade_atual} / Mín: ${p.limite_minimo} (${p.unidade || "un"})` })
+          ])
+        ])
+      );
+    }
+  }
+  container.append(lowCard);
+}
+
+function formatWhatsAppOrderMessage(fornecedor, itens) {
+  const lines = [
+    `*PASTELARIA DO TIOZINHO*`,
+    `Olá, *${fornecedor.nome}*! Segue nosso pedido de reposição:`,
+    ""
+  ];
+  for (const it of itens) {
+    lines.push(`• *${it.nome}*: *${it.qty} ${it.unidade || "un"}*`);
+  }
+  lines.push("");
+  lines.push(fornecedor.mensagem_padrao ? `_${fornecedor.mensagem_padrao}_` : "*Por favor, confirme disponibilidade, valor e previsão de entrega.*");
+  return lines.join("\n");
+}
+
+function renderAdminFornecedores(container) {
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "Fornecedores, Pedidos e Contas a Pagar" }),
+        el("p", { class: "page-subtitle", text: "Código 55 automático • Mensagem em negrito • Controle de dívida por fornecedor" })
+      ])
+    ])
+  );
+
+  // Cadastro de Fornecedor
+  const addCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Novo Fornecedor" })]);
+  const nomeInput = el("input", { type: "text", placeholder: "Nome do fornecedor" });
+  const telInput = el("input", { type: "tel", placeholder: "Ex: 73999999999 (adiciona 55 automaticamente)" });
+  const msgInput = el("input", { type: "text", placeholder: "Observação padrão (opcional)" });
+
+  const btnSaveForn = el("button", {
+    type: "button",
+    class: "btn btn-primary",
+    text: "Salvar Fornecedor",
+    onClick: async () => {
+      if (!nomeInput.value.trim()) {
+        showToast("Informe o nome do fornecedor.", "error");
+        return;
+      }
+      const phone = normalizePhoneBR(telInput.value);
+      const { error } = await supabase.from("fornecedores").insert({
+        nome: nomeInput.value.trim(),
+        telefone: phone,
+        mensagem_padrao: msgInput.value.trim() || null,
+        saldo_devedor: 0,
+        ativo: true
+      });
+      if (error) {
+        showToast(`Erro ao cadastrar fornecedor: ${error.message}`, "error");
+        return;
+      }
+      nomeInput.value = "";
+      telInput.value = "";
+      msgInput.value = "";
+      showToast("Fornecedor cadastrado!", "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
+
+  addCard.append(
+    el("div", { class: "grid-3" }, [
+      el("div", { class: "form-group" }, [el("label", { text: "Nome" }), nomeInput]),
+      el("div", { class: "form-group" }, [el("label", { text: "Telefone / WhatsApp" }), telInput]),
+      el("div", { class: "form-group" }, [el("label", { text: "Mensagem / Obs. Padrão" }), msgInput])
+    ]),
+    btnSaveForn
+  );
+  container.append(addCard);
+
+  // Filtro de pesquisa
+  container.append(
+    el("div", { class: "filter-bar" }, [
+      el("input", {
+        type: "search",
+        placeholder: "🔍 Pesquisar fornecedor por nome ou telefone...",
+        value: state.filters.fornecedorSearch,
+        onInput: (e) => {
+          state.filters.fornecedorSearch = e.target.value;
+          renderMain();
+        }
+      })
+    ])
+  );
+
+  const q = state.filters.fornecedorSearch.trim().toLowerCase();
+  const list = state.fornecedores.filter(
+    (f) => f.ativo !== false && (!q || (f.nome || "").toLowerCase().includes(q) || (f.telefone || "").includes(q))
+  );
+
+  for (const f of list) {
+    const lowProds = state.produtos.filter(
+      (p) => p.ativo !== false && p.fornecedor_id === f.id && isLowStock(p)
+    );
+    const itemsDraft = lowProds.map((p) => ({
+      id: p.id,
+      nome: p.nome,
+      unidade: p.unidade || "un",
+      qty: Math.max(Number(p.limite_minimo || 0) - Number(p.quantidade_atual || 0), 1),
+      checked: true
+    }));
+
+    const card = el("div", { class: "card" });
+    const debtBadge = el("span", {
+      class: `badge ${Number(f.saldo_devedor || 0) > 0 ? "badge-danger" : "badge-success"}`,
+      text: `Deve: ${formatMoney(f.saldo_devedor || 0)}`
+    });
+
+    const btnDelete = el("button", {
+      type: "button",
+      class: "btn btn-danger btn-sm",
+      text: "Excluir",
+      onClick: async () => {
+        const ok = await confirmAction({
+          title: "Excluir Fornecedor",
+          message: `Deseja realmente excluir o fornecedor ${f.nome}?`,
+          confirmLabel: "Excluir",
+          danger: true
+        });
+        if (!ok) return;
+        const { error } = await supabase.from("fornecedores").delete().eq("id", f.id);
+        if (error) {
+          showToast(`Erro ao excluir: ${error.message}`, "error");
+          return;
+        }
+        showToast("Fornecedor excluído.", "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    const btnAbaterDivida = el("button", {
+      type: "button",
+      class: "btn btn-outline btn-sm",
+      text: "Registrar Pagamento / Abater",
+      onClick: () => {
+        openModal(`Pagar / Abater — ${f.nome}`, (body) => {
+          const valInput = el("input", { type: "number", step: "0.01", min: "0.01", value: String(f.saldo_devedor || "") });
+          const obsInput = el("input", { type: "text", placeholder: "Ex: Pix parcial / Acerto semanal" });
+
+          const btnConfirm = el("button", {
+            type: "button",
+            class: "btn btn-success btn-block",
+            text: "Confirmar Pagamento",
+            onClick: async () => {
+              const pago = Number(valInput.value || 0);
+              if (pago <= 0) {
+                showToast("Informe um valor maior que zero.", "error");
+                return;
+              }
+              const novoSaldo = Math.max(Number(f.saldo_devedor || 0) - pago, 0);
+              await supabase.from("fornecedores").update({ saldo_devedor: novoSaldo }).eq("id", f.id);
+              await supabase.from("pagamentos_fornecedores").insert({
+                fornecedor_id: f.id,
+                valor: pago,
+                observacao: obsInput.value.trim() || null,
+                registrado_por: state.profile.id
+              });
+              closeModal();
+              showToast("Pagamento registrado!", "success");
+              await loadAllData();
+              renderMain();
+            }
+          });
+          body.append(
+            el("div", { class: "form-group" }, [el("label", { text: "Valor Pago (R$)" }), valInput]),
+            el("div", { class: "form-group" }, [el("label", { text: "Observação" }), obsInput]),
+            btnConfirm
+          );
         });
       }
     });
 
-    const valor = Number($("#rec-valor").value);
-    const pagamentos = valor > 0 ? [{ forma_pagamento_id: $("#rec-forma").value, valor }] : [];
+    card.append(
+      el("div", { class: "item-top", style: "margin-bottom:0.65rem;" }, [
+        el("div", {}, [
+          el("strong", { text: f.nome }),
+          el("div", { class: "page-subtitle", text: `WhatsApp: +${normalizePhoneBR(f.telefone) || "Não informado"}` })
+        ]),
+        el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
+          debtBadge,
+          btnAbaterDivida,
+          btnDelete
+        ])
+      ])
+    );
 
-    const { error } = await supabase.rpc("rpc_receber_pedido_fornecedor", {
-      p_pedido_id: ped.id,
-      p_itens: itens,
-      p_pagamentos: pagamentos,
-      p_valor_total: valor
-    });
+    if (itemsDraft.length) {
+      for (const it of itemsDraft) {
+        const qInp = el("input", {
+          type: "number",
+          step: "any",
+          min: "0",
+          value: it.qty,
+          style: "max-width:90px;",
+          onInput: (e) => {
+            it.qty = Number(e.target.value || 0);
+          }
+        });
+        const chk = el("input", {
+          type: "checkbox",
+          checked: true,
+          style: "width:auto;",
+          onChange: (e) => {
+            it.checked = e.target.checked;
+          }
+        });
+        card.append(
+          el("div", { class: "item-row" }, [
+            el("div", { style: "display:flex; justify-content:space-between; align-items:center; gap:0.5rem;" }, [
+              el("label", { style: "display:flex; align-items:center; gap:0.45rem; margin:0;" }, [chk, it.nome]),
+              el("div", { style: "display:flex; align-items:center; gap:0.35rem;" }, [qInp, el("span", { class: "page-subtitle", text: it.unidade })])
+            ])
+          ])
+        );
+      }
 
-    if (error) showToast(error.message, "error");
-    else {
-      showToast("Recebimento confirmado e estoque atualizado!", "success");
-      closeModal();
-      renderFornecedores();
+      const btnWpp = el("button", {
+        type: "button",
+        class: "btn btn-success btn-block",
+        text: "📲 Registrar Pedido e Enviar WhatsApp Formatado",
+        onClick: async () => {
+          const chosen = itemsDraft.filter((x) => x.checked && x.qty > 0);
+          if (!chosen.length) {
+            showToast("Selecione ao menos um item com quantidade.", "error");
+            return;
+          }
+
+          const { data: ped } = await supabase
+            .from("pedidos_fornecedor")
+            .insert({
+              fornecedor_id: f.id,
+              status: "SOLICITADO",
+              data_solicitacao: new Date().toISOString()
+            })
+            .select()
+            .maybeSingle();
+
+          if (ped?.id) {
+            for (const x of chosen) {
+              await supabase.from("itens_pedido_fornecedor").insert({
+                pedido_id: ped.id,
+                produto_id: x.id,
+                quantidade_pedida: x.qty
+              });
+            }
+          }
+
+          const phone = normalizePhoneBR(f.telefone);
+          const text = encodeURIComponent(formatWhatsAppOrderMessage(f, chosen));
+          if (phone) {
+            window.open(`https://wa.me/${phone}?text=${text}`, "_blank", "noopener");
+          } else {
+            showToast("Pedido registrado, mas o fornecedor não tem telefone cadastrado.", "warning");
+          }
+
+          await loadAllData();
+          renderNav();
+          renderMain();
+        }
+      });
+
+      card.append(btnWpp);
+    } else {
+      card.append(el("p", { class: "page-subtitle", text: "Nenhum produto vinculado a este fornecedor abaixo do mínimo." }));
+    }
+
+    container.append(card);
+  }
+
+  // Seção de recebimentos pendentes também acessível aqui
+  renderRecebimentos(container);
+}
+
+function renderAdminEquipe(container) {
+  const funcionarios = state.usuarios.filter((u) => u.perfil !== "admin");
+
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "Equipe, Mensagens, Folgas e Pagamentos" }),
+        el("p", { class: "page-subtitle", text: "Cadastre funcionários, envie avisos no app ou WhatsApp, escale folgas e registre pagamentos" })
+      ])
+    ])
+  );
+
+  // 1. Cadastrar Funcionário / Usuário
+  const cadCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Cadastrar Membro da Equipe" })]);
+  const nomeInp = el("input", { type: "text", placeholder: "Nome completo ou apelido" });
+  const userInp = el("input", { type: "text", placeholder: "Usuário de login (ex: joao, salao)" });
+  const passInp = el("input", { type: "password", placeholder: "Chave de acesso", autocomplete: "new-password" });
+  const roleSel = el("select", {}, [
+    el("option", { value: "funcionario", text: "Funcionário" }),
+    el("option", { value: "comprador", text: "Comprador" }),
+    el("option", { value: "admin", text: "Administrador" })
+  ]);
+  const wppInp = el("input", { type: "tel", placeholder: "WhatsApp (ex: 73999999999 — 55 automático)" });
+
+  const btnCriarUser = el("button", {
+    type: "button",
+    class: "btn btn-primary",
+    text: "Criar Usuário",
+    onClick: async () => {
+      const loginClean = userInp.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
+      const pass = passInp.value;
+      if (!nomeInp.value.trim() || !loginClean || pass.length < 6) {
+        showToast("Preencha nome, usuário e chave de acesso (mín. 6 caracteres).", "error");
+        return;
+      }
+
+      const email = `${loginClean}${INTERNAL_EMAIL_DOMAIN}`;
+      const { data: authData, error: authErr } = await adminProvisionClient.auth.signUp({
+        email,
+        password: pass
+      });
+
+      if (authErr || !authData?.user?.id) {
+        showToast(`Erro ao criar acesso: ${authErr?.message || "falha no auth"}`, "error");
+        return;
+      }
+
+      const phone = normalizePhoneBR(wppInp.value);
+      const { error: profErr } = await supabase.from("usuarios").insert({
+        id: authData.user.id,
+        nome: nomeInp.value.trim(),
+        perfil: roleSel.value,
+        telefone_wpp: phone || null,
+        ativo: true
+      });
+
+      if (profErr) {
+        showToast(`Usuário criado no Auth, mas houve erro no perfil: ${profErr.message}`, "error");
+        return;
+      }
+
+      nomeInp.value = "";
+      userInp.value = "";
+      passInp.value = "";
+      wppInp.value = "";
+      showToast(`Usuário "${loginClean}" cadastrado!`, "success");
+      await loadAllData();
+      renderMain();
     }
   });
-}
 
-async function renderProdutosAdm() {
-  await fetchProdutos();
-  $("#main-content").innerHTML = `
-    <div class="section-header">
-      <h2>🥟 Produtos Cadastrados</h2>
-      <button class="btn btn-primary btn-sm" id="btn-novo-prod">+ Novo Produto</button>
-    </div>
-    ${state.produtos.map((p) => `
-      <div class="card ${!p.ativo ? "" : Number(p.quantidade_atual) < Number(p.limite_minimo) ? "card-low" : ""}" style="${!p.ativo ? "opacity:0.6" : ""}">
-        <div class="card-top">
-          <div>
-            <div class="card-title">${p.nome} ${!p.ativo ? "(Inativo)" : ""}</div>
-            <div class="card-meta">${p.categorias?.nome} • Setor: ${p.setores?.nome} • Fonte: ${p.fonte}</div>
-            <div class="card-meta">Estoque: <strong>${p.quantidade_atual}</strong> / Mín: <strong>${p.limite_minimo}</strong> ${p.unidades_medida?.sigla}</div>
-          </div>
-          <button class="btn btn-light btn-sm btn-edit-prod" data-id="${p.id}">Editar</button>
-        </div>
-      </div>
-    `).join("")}
-  `;
+  cadCard.append(
+    el("div", { class: "grid-3" }, [
+      el("div", { class: "form-group" }, [el("label", { text: "Nome" }), nomeInp]),
+      el("div", { class: "form-group" }, [el("label", { text: "Usuário" }), userInp]),
+      el("div", { class: "form-group" }, [el("label", { text: "Chave de Acesso" }), passInp]),
+      el("div", { class: "form-group" }, [el("label", { text: "Perfil" }), roleSel]),
+      el("div", { class: "form-group" }, [el("label", { text: "Telefone WhatsApp" }), wppInp])
+    ]),
+    btnCriarUser
+  );
+  container.append(cadCard);
 
-  $("#btn-novo-prod").addEventListener("click", () => openProdutoModal());
-  document.querySelectorAll(".btn-edit-prod").forEach((b) => {
-    b.addEventListener("click", () => {
-      const p = state.produtos.find((x) => x.id === b.dataset.id);
-      openProdutoModal(p);
-    });
-  });
-}
+  // 2. Enviar Mensagem / Aviso + Escala de Folgas + Pagamentos
+  const gridActions = el("div", { class: "grid-2" });
 
-function openProdutoModal(p = null) {
-  openModal(p ? "Editar Produto" : "Novo Produto", `
-    <form id="form-prod">
-      <div class="form-group"><label>Nome do Produto</label><input id="pr-nome" value="${p?.nome || ""}" required /></div>
-      <div class="form-group">
-        <label>Categoria</label>
-        <select id="pr-cat">
-          ${state.categorias.filter((c) => c.ativo).map((c) => `<option value="${c.id}" ${c.id === p?.categoria_id ? "selected" : ""}>${c.nome}</option>`).join("")}
-        </select>
-      </div>
-      <div class="form-group">
-        <label>Setor Responsável pela Conferência</label>
-        <select id="pr-setor">
-          ${state.setores.map((s) => `<option value="${s.id}" ${s.id === p?.setor_id ? "selected" : ""}>${s.nome}</option>`).join("")}
-        </select>
-      </div>
-      <div class="form-group">
-        <label>Fonte de Compra</label>
-        <select id="pr-fonte">
-          <option value="MERCADO" ${p?.fonte === "MERCADO" ? "selected" : ""}>MERCADO</option>
-          <option value="FORNECEDOR" ${p?.fonte === "FORNECEDOR" ? "selected" : ""}>FORNECEDOR</option>
-        </select>
-      </div>
-      <div class="form-group">
-        <label>Fornecedor (se aplicável)</label>
-        <select id="pr-forn">
-          <option value="">-- Nenhum --</option>
-          ${state.fornecedores.filter((f) => f.ativo).map((f) => `<option value="${f.id}" ${f.id === p?.fornecedor_id ? "selected" : ""}>${f.nome}</option>`).join("")}
-        </select>
-      </div>
-      <div class="form-group">
-        <label>Unidade de Medida</label>
-        <select id="pr-uni">
-          ${state.unidades.map((u) => `<option value="${u.id}" ${u.id === p?.unidade_id ? "selected" : ""}>${u.sigla} (${u.descricao})</option>`).join("")}
-        </select>
-      </div>
-      <div class="form-group"><label>Limite Mínimo de Estoque</label><input type="number" step="0.01" id="pr-min" value="${p?.limite_minimo ?? 5}" required /></div>
-      <div class="form-group"><label>Quantidade Atual</label><input type="number" step="0.01" id="pr-atual" value="${p?.quantidade_atual ?? 0}" required /></div>
-      <div class="form-group">
-        <label>Status</label>
-        <select id="pr-ativo">
-          <option value="true" ${p?.ativo !== false ? "selected" : ""}>Ativo</option>
-          <option value="false" ${p?.ativo === false ? "selected" : ""}>Inativo</option>
-        </select>
-      </div>
-      <button type="submit" class="btn btn-primary btn-block">Salvar Produto</button>
-    </form>
-  `);
+  // Card Mensagem / Aviso
+  const msgCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "💬 Enviar Mensagem / Aviso" })]);
+  const destSel = el("select", {}, [
+    el("option", { value: "", text: "📢 Aviso Geral (Todos)" }),
+    ...state.usuarios.map((u) => el("option", { value: u.id, text: `👤 ${u.nome} (${u.perfil})` }))
+  ]);
+  const tituloMsg = el("input", { type: "text", placeholder: "Título (ex: Escala, Aviso, Atenção)" });
+  const corpoMsg = el("textarea", { rows: "3", placeholder: "Escreva a mensagem ou aviso..." });
 
-  $("#form-prod").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const payload = {
-      nome: $("#pr-nome").value.trim(),
-      categoria_id: $("#pr-cat").value,
-      setor_id: $("#pr-setor").value,
-      fonte: $("#pr-fonte").value,
-      fornecedor_id: $("#pr-forn").value || null,
-      unidade_id: $("#pr-uni").value,
-      limite_minimo: Number($("#pr-min").value),
-      quantidade_atual: Number($("#pr-atual").value),
-      ativo: $("#pr-ativo").value === "true"
-    };
-
-    const res = p
-      ? await supabase.from("produtos").update(payload).eq("id", p.id)
-      : await supabase.from("produtos").insert(payload);
-
-    if (res.error) showToast(res.error.message, "error");
-    else {
-      showToast("Produto salvo!", "success");
-      closeModal();
-      renderProdutosAdm();
+  const btnSendApp = el("button", {
+    type: "button",
+    class: "btn btn-primary btn-sm",
+    text: "Enviar no App",
+    onClick: async () => {
+      if (!tituloMsg.value.trim() || !corpoMsg.value.trim()) {
+        showToast("Preencha título e mensagem.", "error");
+        return;
+      }
+      const { error } = await supabase.from("mensagens_equipe").insert({
+        remetente_id: state.profile.id,
+        destinatario_id: destSel.value || null,
+        tipo: destSel.value ? "MENSAGEM" : "AVISO",
+        titulo: tituloMsg.value.trim(),
+        conteudo: corpoMsg.value.trim()
+      });
+      if (error) {
+        showToast(`Erro ao enviar mensagem: ${error.message}`, "error");
+        return;
+      }
+      tituloMsg.value = "";
+      corpoMsg.value = "";
+      showToast("Mensagem enviada!", "success");
+      await loadAllData();
     }
   });
-}
 
-async function renderFinanceiro() {
-  const agora = new Date();
-  const inicioDia = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate()).toISOString();
-  const inicioSemana = new Date(agora.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
-  const inicioMes = new Date(agora.getFullYear(), agora.getMonth(), 1).toISOString();
-
-  const { data: pags } = await supabase
-    .from("pagamentos")
-    .select("*, formas_pagamento(nome, tipo), usuarios(nome_completo)")
-    .order("data_pagamento", { ascending: false })
-    .limit(200);
-
-  const lista = pags || [];
-  const totalDia = lista.filter((p) => p.data_pagamento >= inicioDia).reduce((s, p) => s + Number(p.valor), 0);
-  const totalSemana = lista.filter((p) => p.data_pagamento >= inicioSemana).reduce((s, p) => s + Number(p.valor), 0);
-  const totalMes = lista.filter((p) => p.data_pagamento >= inicioMes).reduce((s, p) => s + Number(p.valor), 0);
-
-  const porForma = {};
-  lista.filter((p) => p.data_pagamento >= inicioMes).forEach((p) => {
-    const nome = p.formas_pagamento?.nome || "Outro";
-    porForma[nome] = (porForma[nome] || 0) + Number(p.valor);
+  const btnSendWpp = el("button", {
+    type: "button",
+    class: "btn btn-success btn-sm",
+    text: "📲 Enviar no WhatsApp",
+    onClick: () => {
+      const target = state.usuarios.find((u) => u.id === destSel.value);
+      const phone = normalizePhoneBR(target?.telefone_wpp);
+      if (!phone) {
+        showToast("Selecione um funcionário com telefone WhatsApp cadastrado.", "warning");
+        return;
+      }
+      const txt = encodeURIComponent(`*PASTELARIA DO TIOZINHO*\n*${tituloMsg.value.trim() || "Aviso"}*\n\n${corpoMsg.value.trim()}`);
+      window.open(`https://wa.me/${phone}?text=${txt}`, "_blank", "noopener");
+    }
   });
 
-  $("#main-content").innerHTML = `
-    <div class="section-header">
-      <h2>💰 Controle Financeiro de Compras</h2>
-    </div>
+  msgCard.append(
+    el("div", { class: "form-group" }, [el("label", { text: "Destinatário" }), destSel]),
+    el("div", { class: "form-group" }, [el("label", { text: "Título" }), tituloMsg]),
+    el("div", { class: "form-group" }, [el("label", { text: "Mensagem" }), corpoMsg]),
+    el("div", { style: "display:flex; gap:0.5rem; flex-wrap:wrap;" }, [btnSendApp, btnSendWpp])
+  );
 
-    <div class="kpi-grid">
-      <div class="kpi-card"><div class="kpi-label">Gasto Hoje</div><div class="kpi-value">${fmtMoney(totalDia)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Últimos 7 Dias</div><div class="kpi-value">${fmtMoney(totalSemana)}</div></div>
-      <div class="kpi-card warning"><div class="kpi-label">Total no Mês</div><div class="kpi-value">${fmtMoney(totalMes)}</div></div>
-    </div>
+  // Card Escala de Folga & Pagamento
+  const extraCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "📅 Folgas & Pagamentos da Equipe" })]);
+  const funcSel = el("select", {}, [
+    el("option", { value: "", text: "Selecione o funcionário..." }),
+    ...(funcionarios.length ? funcionarios : state.usuarios).map((u) =>
+      el("option", { value: u.id, text: `${u.nome} (${u.perfil})` })
+    )
+  ]);
+  const folgaDate = el("input", { type: "date" });
+  const folgaObs = el("input", { type: "text", placeholder: "Obs. da folga (opcional)" });
+  const btnFolga = el("button", {
+    type: "button",
+    class: "btn btn-info btn-sm",
+    text: "Salvar Folga",
+    onClick: async () => {
+      if (!funcSel.value || !folgaDate.value) {
+        showToast("Escolha o funcionário e a data da folga.", "error");
+        return;
+      }
+      const { error } = await supabase.from("escalas_folga").upsert({
+        usuario_id: funcSel.value,
+        data_folga: folgaDate.value,
+        observacao: folgaObs.value.trim() || null,
+        criado_por: state.profile.id
+      });
+      if (error) {
+        showToast(`Erro ao salvar folga: ${error.message}`, "error");
+        return;
+      }
+      folgaObs.value = "";
+      showToast("Folga registrada!", "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
 
-    <div class="card">
-      <h3 style="margin-bottom:0.75rem;font-size:1rem">Gastos do Mês por Forma de Pagamento / Cartão</h3>
-      <div class="chart-box"><canvas id="chart-financeiro"></canvas></div>
-    </div>
+  const pagValor = el("input", { type: "number", step: "0.01", min: "0.01", placeholder: "Valor (R$)" });
+  const pagTipo = el("select", {}, [
+    el("option", { value: "DIARIA", text: "Diária" }),
+    el("option", { value: "SALARIO", text: "Salário" }),
+    el("option", { value: "VALE", text: "Vale / Adiantamento" }),
+    el("option", { value: "BONUS", text: "Bônus" })
+  ]);
+  const btnPag = el("button", {
+    type: "button",
+    class: "btn btn-success btn-sm",
+    text: "Registrar Pagamento",
+    onClick: async () => {
+      if (!funcSel.value || Number(pagValor.value || 0) <= 0) {
+        showToast("Selecione o funcionário e informe um valor válido.", "error");
+        return;
+      }
+      const { error } = await supabase.from("pagamentos_funcionarios").insert({
+        usuario_id: funcSel.value,
+        tipo_pagamento: pagTipo.value,
+        valor: Number(pagValor.value),
+        status: "PAGO",
+        registrado_por: state.profile.id
+      });
+      if (error) {
+        showToast(`Erro ao registrar pagamento: ${error.message}`, "error");
+        return;
+      }
+      pagValor.value = "";
+      showToast("Pagamento registrado!", "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
 
-    <div class="card">
-      <h3 style="margin-bottom:0.75rem;font-size:1rem">Histórico de Pagamentos</h3>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Data</th><th>Origem</th><th>Forma/Cartão</th><th>Valor</th></tr></thead>
-          <tbody>
-            ${lista.slice(0, 40).map((p) => `
-              <tr>
-                <td>${fmtDate(p.data_pagamento)}</td>
-                <td>${p.compra_id ? "Supermercado" : "Fornecedor"}</td>
-                <td>${p.formas_pagamento?.nome}</td>
-                <td><strong>${fmtMoney(p.valor)}</strong></td>
-              </tr>
-            `).join("")}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  `;
+  extraCard.append(
+    el("div", { class: "form-group" }, [el("label", { text: "Funcionário" }), funcSel]),
+    el("div", { class: "grid-2" }, [
+      el("div", { class: "form-group" }, [el("label", { text: "Data da Folga" }), folgaDate]),
+      el("div", { class: "form-group" }, [el("label", { text: "Obs. Folga" }), folgaObs])
+    ]),
+    el("div", { class: "form-group" }, [btnFolga]),
+    el("hr", { style: "border:none; border-top:1px solid var(--border); margin:0.75rem 0;" }),
+    el("div", { class: "grid-2" }, [
+      el("div", { class: "form-group" }, [el("label", { text: "Tipo" }), pagTipo]),
+      el("div", { class: "form-group" }, [el("label", { text: "Valor (R$)" }), pagValor])
+    ]),
+    btnPag
+  );
 
-  if (window.Chart && Object.keys(porForma).length) {
-    state.activeChart = new Chart($("#chart-financeiro"), {
-      type: "doughnut",
-      data: {
-        labels: Object.keys(porForma),
-        datasets: [{
-          data: Object.values(porForma),
-          backgroundColor: ["#f59e0b", "#ea580c", "#1e293b", "#16a34a", "#2563eb", "#9333ea"]
-        }]
-      },
-      options: { responsive: true, maintainAspectRatio: false }
-    });
+  gridActions.append(msgCard, extraCard);
+  container.append(gridActions);
+
+  // Resumo de Equipe e Pagamentos Recentes
+  const userMap = Object.fromEntries(state.usuarios.map((u) => [u.id, u]));
+  const listCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "Pagamentos Registrados" })]);
+  if (!state.pagamentosFunc.length) {
+    listCard.append(el("p", { class: "page-subtitle", text: "Nenhum pagamento registrado ainda." }));
+  } else {
+    for (const pg of state.pagamentosFunc.slice(0, 20)) {
+      listCard.append(
+        el("div", { class: "item-row" }, [
+          el("div", { class: "item-top" }, [
+            el("strong", { text: `${userMap[pg.usuario_id]?.nome || "Funcionário"} — ${pg.tipo_pagamento}` }),
+            el("span", { class: "badge badge-success", text: formatMoney(pg.valor) })
+          ]),
+          el("div", { class: "page-subtitle", text: `Data: ${formatDateBR(pg.data_pagamento)}` })
+        ])
+      );
+    }
+  }
+  container.append(listCard);
+}
+
+function renderAdminProdutos(container) {
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "Produtos e Subgrupos" }),
+        el("p", { class: "page-subtitle", text: "Cadastre e edite insumos usando subgrupos (Limpeza, Recheio, Embalagem etc.)" })
+      ])
+    ])
+  );
+
+  const formCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Novo Produto" })]);
+  const nomeInp = el("input", { type: "text", placeholder: "Ex: Carne moída, Detergente, Saco Pastel" });
+  const subInp = el("input", { type: "text", placeholder: "Ex: Recheio, Limpeza, Embalagem" });
+  const unInp = el("input", { type: "text", value: "un", placeholder: "kg, g, L, un, pct" });
+  const minInp = el("input", { type: "number", step: "any", min: "0", value: "5" });
+  const qtdInp = el("input", { type: "number", step: "any", min: "0", value: "0" });
+  const fornSel = el("select", {}, [
+    el("option", { value: "", text: "Sem fornecedor específico (Mercado)" }),
+    ...state.fornecedores.map((f) => el("option", { value: f.id, text: f.nome }))
+  ]);
+
+  const btnSave = el("button", {
+    type: "button",
+    class: "btn btn-primary",
+    text: "Cadastrar Produto",
+    onClick: async () => {
+      if (!nomeInp.value.trim()) {
+        showToast("Informe o nome do produto.", "error");
+        return;
+      }
+      const { error } = await supabase.from("produtos").insert({
+        nome: nomeInp.value.trim(),
+        subgrupo: subInp.value.trim() || "Geral",
+        unidade: unInp.value.trim() || "un",
+        limite_minimo: Number(minInp.value || 0),
+        quantidade_atual: Number(qtdInp.value || 0),
+        fornecedor_id: fornSel.value || null,
+        ativo: true
+      });
+      if (error) {
+        showToast(`Erro ao cadastrar produto: ${error.message}`, "error");
+        return;
+      }
+      nomeInp.value = "";
+      qtdInp.value = "0";
+      showToast("Produto cadastrado!", "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
+
+  formCard.append(
+    el("div", { class: "grid-3" }, [
+      el("div", { class: "form-group" }, [el("label", { text: "Nome do Produto" }), nomeInp]),
+      el("div", { class: "form-group" }, [el("label", { text: "Subgrupo" }), subInp]),
+      el("div", { class: "form-group" }, [el("label", { text: "Unidade" }), unInp]),
+      el("div", { class: "form-group" }, [el("label", { text: "Limite Mínimo" }), minInp]),
+      el("div", { class: "form-group" }, [el("label", { text: "Quantidade Inicial" }), qtdInp]),
+      el("div", { class: "form-group" }, [el("label", { text: "Fornecedor" }), fornSel])
+    ]),
+    btnSave
+  );
+  container.append(formCard);
+
+  buildFilterBar(container, { showSort: true, defaultSort: "alfabetica" });
+
+  for (const p of getFilteredProdutos()) {
+    container.append(
+      el("div", { class: `item-row ${isLowStock(p) ? "alert-low" : ""} ${isStale(p) ? "alert-stale" : ""}` }, [
+        el("div", { class: "item-top" }, [
+          el("div", {}, [
+            el("strong", { text: p.nome }),
+            el("div", { class: "page-subtitle", text: `Saldo: ${p.quantidade_atual ?? 0} ${p.unidade || "un"} • Mínimo: ${p.limite_minimo ?? 0}` })
+          ]),
+          el("span", { class: "badge badge-info", text: getSubgrupo(p) })
+        ])
+      ])
+    );
   }
 }
 
-async function renderRelatoriosConsumo() {
-  await fetchProdutos();
-  const ativos = state.produtos.filter((p) => p.ativo);
+function renderAdminFinanceiro(container) {
+  const totalCompras = state.compras.reduce((acc, c) => acc + Number(c.valor_total || 0), 0);
+  const totalFunc = state.pagamentosFunc.reduce((acc, p) => acc + Number(p.valor || 0), 0);
+  const totalFornPago = state.pagamentosForn.reduce((acc, p) => acc + Number(p.valor || 0), 0);
+  const totalDividaForn = state.fornecedores.reduce((acc, f) => acc + Number(f.saldo_devedor || 0), 0);
 
-  $("#main-content").innerHTML = `
-    <div class="section-header"><h2>📈 Histórico e Consumo por Produto</h2></div>
-    <div class="form-group">
-      <label>Selecione o Produto para ver a evolução do estoque:</label>
-      <select id="rel-prod-select">
-        ${ativos.map((p) => `<option value="${p.id}">${p.nome} (${p.unidades_medida?.sigla})</option>`).join("")}
-      </select>
-    </div>
-    <div class="card">
-      <div class="chart-box"><canvas id="chart-consumo"></canvas></div>
-    </div>
-    <div id="rel-historico-lista"></div>
-  `;
+  container.append(
+    el("h2", { class: "page-title", style: "margin-bottom:0.85rem;", text: "Financeiro & Consumo" }),
+    el("div", { class: "stats-grid" }, [
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Compras (Mercado)" }), el("div", { class: "stat-value", text: formatMoney(totalCompras) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Pagamentos Equipe" }), el("div", { class: "stat-value", text: formatMoney(totalFunc) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Pagos a Fornecedores" }), el("div", { class: "stat-value", text: formatMoney(totalFornPago) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saldo Devedor Forn." }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalDividaForn) })])
+    ])
+  );
 
-  const loadChart = async (prodId) => {
-    const { data } = await supabase
-      .from("conferencias")
-      .select("*, usuarios(nome_completo)")
-      .eq("produto_id", prodId)
-      .order("criado_em", { ascending: true })
-      .limit(30);
+  // Resumo de saldo devedor por fornecedor
+  const fornCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "Quanto Deve para Cada Fornecedor" })]);
+  for (const f of state.fornecedores) {
+    fornCard.append(
+      el("div", { class: "item-row" }, [
+        el("div", { class: "item-top" }, [
+          el("strong", { text: f.nome }),
+          el("span", {
+            class: `badge ${Number(f.saldo_devedor || 0) > 0 ? "badge-danger" : "badge-success"}`,
+            text: formatMoney(f.saldo_devedor || 0)
+          })
+        ])
+      ])
+    );
+  }
+  container.append(fornCard);
+}
 
-    const regs = data || [];
-    if (state.activeChart) state.activeChart.destroy();
+function renderAdminCadastros(container) {
+  container.append(el("h2", { class: "page-title", style: "margin-bottom:0.85rem;", text: "Configurações e Cadastros" }));
 
-    if (window.Chart) {
-      state.activeChart = new Chart($("#chart-consumo"), {
-        type: "line",
-        data: {
-          labels: regs.map((r) => new Date(r.criado_em).toLocaleDateString("pt-BR")),
-          datasets: [{
-            label: "Quantidade Conferida",
-            data: regs.map((r) => r.quantidade_informada),
-            borderColor: "#ea580c",
-            backgroundColor: "rgba(234, 88, 12, 0.15)",
-            fill: true,
-            tension: 0.25
-          }]
-        },
-        options: { responsive: true, maintainAspectRatio: false }
-      });
+  const diasCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "Prazo de Alerta de Conferência Desatualizada (!)" })]);
+  const diasInp = el("input", { type: "number", min: "1", max: "90", value: String(state.staleDays), style: "max-width:140px;" });
+  const btnDias = el("button", {
+    type: "button",
+    class: "btn btn-primary btn-sm",
+    text: "Aplicar Prazo",
+    onClick: () => {
+      state.staleDays = Math.max(Number(diasInp.value || 7), 1);
+      showToast(`Alerta configurado para ${state.staleDays} dia(s).`, "success");
+      renderMain();
     }
-
-    $("#rel-historico-lista").innerHTML = regs.slice().reverse().map((r) => `
-      <div class="card">
-        <div class="card-top">
-          <div>
-            <strong>${fmtDate(r.criado_em)}</strong>
-            <div class="card-meta">Conferido por: ${r.usuarios?.nome_completo}</div>
-          </div>
-          <span class="badge badge-neutral">${r.quantidade_anterior} → <strong>${r.quantidade_informada}</strong></span>
-        </div>
-      </div>
-    `).join("") || `<div class="card">Sem conferências registradas para este produto.</div>`;
-  };
-
-  $("#rel-prod-select").addEventListener("change", (e) => loadChart(e.target.value));
-  if (ativos.length) loadChart(ativos[0].id);
+  });
+  diasCard.append(
+    el("div", { style: "display:flex; gap:0.6rem; align-items:center;" }, [
+      el("span", { class: "page-subtitle", text: "Marcar como desatualizado após (dias):" }),
+      diasInp,
+      btnDias
+    ])
+  );
+  container.append(diasCard);
 }
 
-async function renderCadastrosGerais() {
-  const { data: users } = await supabase.from("usuarios").select("*, setores(nome)").order("nome_completo");
-
-  $("#main-content").innerHTML = `
-    <div class="section-header"><h2>⚙️ Configurações e Cadastros</h2></div>
-
-    <div class="card">
-      <h3>Prazo de Estoque Desatualizado</h3>
-      <div class="inline-action">
-        <input type="number" min="1" id="cfg-dias" value="${state.config.dias_estoque_desatualizado}" />
-        <span>dias sem conferência</span>
-        <button class="btn btn-primary btn-sm" id="btn-save-cfg">Salvar</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-top">
-        <h3>Usuários do Sistema</h3>
-        <button class="btn btn-primary btn-sm" id="btn-novo-user">+ Novo Usuário</button>
-      </div>
-      ${(users || []).map((u) => `
-        <div style="display:flex;justify-content:space-between;align-items:center;padding:0.5rem 0;border-bottom:1px solid var(--border)">
-          <div>
-            <strong>${u.nome_completo}</strong> (@${u.username})
-            <div class="card-meta">Perfil: ${u.perfil.toUpperCase()} ${u.setores?.nome ? `• ${u.setores.nome}` : ""}</div>
-          </div>
-          <button class="btn btn-light btn-sm btn-toggle-user" data-id="${u.id}" data-ativo="${u.ativo}">
-            ${u.ativo ? "Ativo" : "Inativo"}
-          </button>
-        </div>
-      `).join("")}
-    </div>
-
-    <div class="card">
-      <div class="card-top">
-        <h3>Formas de Pagamento & Cartões</h3>
-        <button class="btn btn-primary btn-sm" id="btn-nova-forma">+ Adicionar</button>
-      </div>
-      ${state.formasPagamento.map((f) => `
-        <div style="display:flex;justify-content:space-between;padding:0.4rem 0;border-bottom:1px solid var(--border)">
-          <span><strong>${f.nome}</strong> (${f.tipo})</span>
-          <span class="badge ${f.ativo ? "badge-success" : "badge-neutral"}">${f.ativo ? "Ativo" : "Inativo"}</span>
-        </div>
-      `).join("")}
-    </div>
-
-    <div class="card">
-      <div class="card-top">
-        <h3>Categorias de Produtos</h3>
-        <button class="btn btn-primary btn-sm" id="btn-nova-cat">+ Nova Categoria</button>
-      </div>
-      ${state.categorias.map((c) => `
-        <div style="display:flex;justify-content:space-between;padding:0.4rem 0;border-bottom:1px solid var(--border)">
-          <span>${c.nome}</span>
-          <span class="badge ${c.ativo ? "badge-success" : "badge-neutral"}">${c.ativo ? "Ativa" : "Inativa"}</span>
-        </div>
-      `).join("")}
-    </div>
-  `;
-
-  $("#btn-save-cfg").addEventListener("click", async () => {
-    const dias = Number($("#cfg-dias").value);
-    await supabase.from("configuracoes").update({ dias_estoque_desatualizado: dias }).eq("id", 1);
-    state.config.dias_estoque_desatualizado = dias;
-    showToast("Prazo atualizado!", "success");
-  });
-
-  $("#btn-novo-user").addEventListener("click", () => {
-    openModal("Cadastrar Novo Usuário", `
-      <form id="form-user">
-        <div class="form-group"><label>Nome Completo</label><input id="u-nome" required /></div>
-        <div class="form-group"><label>Login / Usuário (sem espaços)</label><input id="u-user" placeholder="ex: carlos" required /></div>
-        <div class="form-group"><label>Senha ou PIN (mínimo 6 caracteres)</label><input type="password" minlength="6" id="u-pass" required /></div>
-        <div class="form-group">
-          <label>Perfil de Acesso</label>
-          <select id="u-role">
-            <option value="funcionario">Funcionário (Conferência)</option>
-            <option value="comprador">Comprador (Mercado)</option>
-            <option value="admin">Administrador</option>
-          </select>
-        </div>
-        <div class="form-group">
-          <label>Setor Principal (para Funcionários)</label>
-          <select id="u-setor">
-            <option value="">-- Todos / Nenhum --</option>
-            ${state.setores.map((s) => `<option value="${s.id}">${s.nome}</option>`).join("")}
-          </select>
-        </div>
-        <button type="submit" class="btn btn-primary btn-block">Criar Conta</button>
-      </form>
-    `);
-
-    $("#form-user").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const username = $("#u-user").value.trim().toLowerCase();
-      const email = usernameToEmail(username);
-      const password = $("#u-pass").value;
-
-      const { data: authData, error: authErr } = await supabaseAdminCreator.auth.signUp({ email, password });
-      if (authErr || !authData.user) {
-        showToast(authErr?.message || "Erro ao criar usuário no Auth.", "error");
-        return;
-      }
-
-      const { error: dbErr } = await supabase.from("usuarios").insert({
-        id: authData.user.id,
-        username,
-        nome_completo: $("#u-nome").value.trim(),
-        perfil: $("#u-role").value,
-        setor_id: $("#u-setor").value || null
-      });
-
-      if (dbErr) showToast(dbErr.message, "error");
-      else {
-        showToast("Usuário criado com sucesso!", "success");
-        closeModal();
-        renderCadastrosGerais();
-      }
-    });
-  });
-
-  document.querySelectorAll(".btn-toggle-user").forEach((b) => {
-    b.addEventListener("click", async () => {
-      if (b.dataset.id === state.user.id) {
-        showToast("Você não pode desativar sua própria conta.", "error");
-        return;
-      }
-      const novoStatus = b.dataset.ativo !== "true";
-      await supabase.from("usuarios").update({ ativo: novoStatus }).eq("id", b.dataset.id);
-      renderCadastrosGerais();
-    });
-  });
-
-  $("#btn-nova-forma").addEventListener("click", () => {
-    openModal("Novo Cartão / Forma de Pagamento", `
-      <form id="form-fp">
-        <div class="form-group"><label>Nome (Ex: Cartão Itaú, Alelo Refeição)</label><input id="fp-nome" required /></div>
-        <div class="form-group">
-          <label>Tipo</label>
-          <select id="fp-tipo">
-            <option value="CARTAO_CREDITO">Cartão de Crédito</option>
-            <option value="CARTAO_DEBITO">Cartão de Débito</option>
-            <option value="VALE_REFEICAO">Vale-Refeição / Alimentação</option>
-            <option value="PIX">PIX</option>
-            <option value="DINHEIRO">Dinheiro</option>
-          </select>
-        </div>
-        <button type="submit" class="btn btn-primary btn-block">Salvar</button>
-      </form>
-    `);
-    $("#form-fp").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      await supabase.from("formas_pagamento").insert({ nome: $("#fp-nome").value.trim(), tipo: $("#fp-tipo").value });
-      await loadBaseDictionaries();
-      closeModal();
-      renderCadastrosGerais();
-    });
-  });
-
-  $("#btn-nova-cat").addEventListener("click", () => {
-    openModal("Nova Categoria", `
-      <form id="form-cat">
-        <div class="form-group"><label>Nome da Categoria</label><input id="cat-nome" required /></div>
-        <button type="submit" class="btn btn-primary btn-block">Salvar</button>
-      </form>
-    `);
-    $("#form-cat").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      await supabase.from("categorias").insert({ nome: $("#cat-nome").value.trim() });
-      await loadBaseDictionaries();
-      closeModal();
-      renderCadastrosGerais();
-    });
-  });
+// ==================== INICIALIZAÇÃO ====================
+async function init() {
+  registerSW();
+  const { data } = await supabase.auth.getSession();
+  if (data?.session) {
+    await handleAuthenticated(data.session);
+  }
 }
 
-initSession();
+init();
