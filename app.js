@@ -278,6 +278,7 @@ function isOverOneDay(pedido) {
 
 function classifyMethod(rawMethod) {
   const m = String(rawMethod || "").toLowerCase();
+  if (m.includes("iten")) return "itens";
   if (m.includes("pix")) return "pix";
   if (m.includes("dinheiro") || m.includes("espécie") || m.includes("especie")) return "dinheiro";
   if (m.includes("cart") || m.includes("crédito") || m.includes("credito") || m.includes("débito") || m.includes("debito")) return "cartao";
@@ -832,23 +833,24 @@ function renderFuncVales(container) {
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "💸 Dinheiro Adiantado (Vale)" }),
-        el("p", { class: "page-subtitle", text: "Registre quanto pegou adiantado para abater no pagamento do final do mês" })
+        el("h2", { class: "page-title", text: "💸 Vale / Adiantamento" }),
+        el("p", { class: "page-subtitle", text: "Registre dinheiro ou itens pegos para abater no pagamento do final do mês" })
       ])
     ])
   );
 
   const formCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "Registrar Adiantamento / Vale" })
+    el("h3", { class: "card-title", text: "Registrar Vale / Adiantamento" })
   ]);
 
-  const valInp = el("input", { type: "number", step: "0.01", min: "0.01", placeholder: "Ex: 50.00" });
-  const dataInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
   const meioSel = el("select", {}, [
     el("option", { value: "Dinheiro", text: "Dinheiro" }),
-    el("option", { value: "PIX", text: "PIX" })
+    el("option", { value: "PIX", text: "PIX" }),
+    el("option", { value: "Itens", text: "Itens (Coxinha, Pastel, Suco...)" })
   ]);
-  const obsInp = el("input", { type: "text", placeholder: "Motivo ou observação (opcional)" });
+  const valInp = el("input", { type: "number", step: "0.01", min: "0.01", placeholder: "Ex: 15.00" });
+  const dataInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+  const obsInp = el("input", { type: "text", placeholder: "Observação (ex: 2 coxinhas, 1 pastel e 1 suco)" });
 
   const btnRegistrar = el("button", {
     type: "button",
@@ -856,6 +858,7 @@ function renderFuncVales(container) {
     text: "Registrar Vale / Adiantamento",
     onClick: async () => {
       const valor = Number(valInp.value || 0);
+      const tipoVale = meioSel.value;
       if (valor <= 0) {
         showToast("Informe um valor maior que zero.", "error");
         return;
@@ -863,18 +866,19 @@ function renderFuncVales(container) {
 
       const ok = await confirmAction({
         title: "Confirmar Vale",
-        message: `Confirmar registro de ${formatMoney(valor)} como adiantamento para abater no final do mês?`,
+        message: `Confirmar registro de ${formatMoney(valor)} (${tipoVale}) para abater no final do mês?`,
         confirmLabel: "Confirmar"
       });
       if (!ok) return;
 
+      const obsPadrao = tipoVale === "Itens" ? "Pegou itens" : "Adiantamento registrado pelo funcionário";
       const { error } = await supabase.from("pagamentos_funcionarios").insert({
         usuario_id: uid,
         tipo_pagamento: "VALE",
-        forma_pagamento: meioSel.value,
+        forma_pagamento: tipoVale,
         valor,
         data_pagamento: dataInp.value || new Date().toISOString().slice(0, 10),
-        observacao: obsInp.value.trim() || "Adiantamento registrado pelo funcionário",
+        observacao: obsInp.value.trim() || obsPadrao,
         status: "ABATER",
         registrado_por: uid
       });
@@ -886,7 +890,8 @@ function renderFuncVales(container) {
 
       valInp.value = "";
       obsInp.value = "";
-      showToast("Adiantamento registrado com sucesso!", "success");
+      meioSel.value = "Dinheiro";
+      showToast("Vale registrado com sucesso!", "success");
       await loadAllData();
       renderMain();
     }
@@ -894,11 +899,11 @@ function renderFuncVales(container) {
 
   formCard.append(
     el("div", { class: "grid-3" }, [
-      el("div", { class: "form-group" }, [el("label", { text: "Valor Pegado (R$)" }), valInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Data" }), dataInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Como Pegou" }), meioSel])
+      el("div", { class: "form-group" }, [el("label", { text: "O que pegou?" }), meioSel]),
+      el("div", { class: "form-group" }, [el("label", { text: "Valor (R$)" }), valInp]),
+      el("div", { class: "form-group" }, [el("label", { text: "Data" }), dataInp])
     ]),
-    el("div", { class: "form-group" }, [el("label", { text: "Observação (opcional)" }), obsInp]),
+    el("div", { class: "form-group" }, [el("label", { text: "Observação (especifique os itens ou motivo)" }), obsInp]),
     btnRegistrar
   );
   container.append(formCard);
@@ -2128,11 +2133,12 @@ function renderAdminFuncionariosPainel(container) {
   const meioSel = el("select", {}, [
     el("option", { value: "Dinheiro", text: "Dinheiro" }),
     el("option", { value: "PIX", text: "PIX" }),
+    el("option", { value: "Itens", text: "Itens (Coxinha, Pastel, Suco...)" }),
     el("option", { value: "Cartão", text: "Cartão" })
   ]);
   const valInp = el("input", { type: "number", step: "0.01", min: "0.01", placeholder: "Valor (R$)" });
   const dataInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
-  const obsInp = el("input", { type: "text", placeholder: "Observação (opcional)" });
+  const obsInp = el("input", { type: "text", placeholder: "Observação (ex: 2 coxinhas, 1 pastel e 1 suco)" });
 
   const btnLancarPag = el("button", {
     type: "button",
@@ -2574,17 +2580,20 @@ function getAllMoneyMovements() {
     });
   }
 
-  // Saídas: Pagamentos e Vales de Funcionários
+  // Saídas: Pagamentos e Vales de Funcionários (somente saídas financeiras; consumo de itens não sai do caixa)
   for (const pe of state.pagamentosFunc) {
+    const metodo = classifyMethod(pe.forma_pagamento);
+    if (metodo === "itens") continue;
     items.push({
       tipo: "SAIDA",
       origem: `Equipe (${pe.tipo_pagamento || "Pagamento"})`,
-      descricao: getUserDisplayName(userMap[pe.usuario_id], "Funcionário"),
+      descricao: `${getUserDisplayName(userMap[pe.usuario_id], "Funcionário")}${pe.observacao ? ` • ${pe.observacao}` : ""}`,
       valor: Number(pe.valor || 0),
-      metodo: classifyMethod(pe.forma_pagamento),
+      metodo,
       data: pe.data_pagamento || pe.criado_em
     });
   }
+
 
   items.sort((a, b) => new Date(b.data || 0).getTime() - new Date(a.data || 0).getTime());
   return items;
