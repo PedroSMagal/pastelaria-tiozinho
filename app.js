@@ -174,6 +174,10 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
+function getUserDisplayName(u, fallback = "Usuário") {
+  return u?.nome_completo || u?.username || u?.nome || fallback;
+}
+
 function normalizePhoneBR(raw) {
   const digits = String(raw || "").replace(/\D/g, "");
   if (!digits) return "";
@@ -361,7 +365,7 @@ async function loadAllData() {
     safeSelect("compras", "criado_em", false),
     safeSelect("conferencias", "criado_em", false),
     safeSelect("formas_pagamento", "nome", true),
-    safeSelect("usuarios", "nome", true)
+    safeSelect("usuarios", "nome_completo", true)
   ]);
 
   state.produtos = produtos;
@@ -459,7 +463,8 @@ async function handleAuthenticated(session) {
 
   state.profile = prof || {
     id: uid,
-    nome: session.user.email?.split("@")[0] || "Usuário",
+    username: session.user.email?.split("@")[0] || "usuario",
+    nome_completo: session.user.email?.split("@")[0] || "Usuário",
     perfil: "funcionario",
     ativo: true
   };
@@ -473,7 +478,7 @@ async function handleAuthenticated(session) {
   $("#login-screen").classList.add("hidden");
   $("#app-shell").classList.remove("hidden");
   const roleLabel = { admin: "Administrador", comprador: "Comprador", funcionario: "Funcionário" }[state.profile.perfil] || state.profile.perfil;
-  $("#user-badge").textContent = `${state.profile.nome} • ${roleLabel}`;
+  $("#user-badge").textContent = `${getUserDisplayName(state.profile)} • ${roleLabel}`;
 
   state.activeTab = "inicio";
   state.filters.sort = state.profile.perfil === "comprador" ? "alfabetica" : "desatualizado";
@@ -652,7 +657,7 @@ function renderFuncHub(container) {
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: `Olá, ${state.profile.nome}!` }),
+        el("h2", { class: "page-title", text: `Olá, ${getUserDisplayName(state.profile)}!` }),
         el("p", { class: "page-subtitle", text: "Escolha o que você precisa fazer agora" })
       ])
     ])
@@ -1054,7 +1059,7 @@ function renderCompradorHub(container) {
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: `Olá, ${state.profile.nome}!` }),
+        el("h2", { class: "page-title", text: `Olá, ${getUserDisplayName(state.profile)}!` }),
         el("p", { class: "page-subtitle", text: "Lista automática ativa — itens abaixo do mínimo entram direto" })
       ])
     ])
@@ -1825,7 +1830,8 @@ function renderAdminEquipe(container) {
       const phone = normalizePhoneBR(wppInp.value);
       const { error: profErr } = await supabase.from("usuarios").insert({
         id: authData.user.id,
-        nome: nomeInp.value.trim(),
+        username: loginClean,
+        nome_completo: nomeInp.value.trim(),
         perfil: roleSel.value,
         telefone_wpp: phone || null,
         ativo: true
@@ -1865,7 +1871,7 @@ function renderAdminEquipe(container) {
   const msgCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "💬 Enviar Mensagem / Aviso" })]);
   const destSel = el("select", {}, [
     el("option", { value: "", text: "📢 Aviso Geral (Todos)" }),
-    ...state.usuarios.map((u) => el("option", { value: u.id, text: `👤 ${u.nome} (${u.perfil})` }))
+    ...state.usuarios.map((u) => el("option", { value: u.id, text: `👤 ${getUserDisplayName(u)} (${u.perfil})` }))
   ]);
   const tituloMsg = el("input", { type: "text", placeholder: "Título (ex: Escala, Aviso, Atenção)" });
   const corpoMsg = el("textarea", { rows: "3", placeholder: "Escreva a mensagem ou aviso..." });
@@ -1925,7 +1931,7 @@ function renderAdminEquipe(container) {
   const funcSel = el("select", {}, [
     el("option", { value: "", text: "Selecione o funcionário..." }),
     ...(funcionarios.length ? funcionarios : state.usuarios).map((u) =>
-      el("option", { value: u.id, text: `${u.nome} (${u.perfil})` })
+      el("option", { value: u.id, text: `${getUserDisplayName(u)} (${u.perfil})` })
     )
   ]);
   const folgaDate = el("input", { type: "date" });
@@ -2015,10 +2021,11 @@ function renderAdminEquipe(container) {
     listCard.append(el("p", { class: "page-subtitle", text: "Nenhum pagamento registrado ainda." }));
   } else {
     for (const pg of state.pagamentosFunc.slice(0, 20)) {
+      const nomeFunc = getUserDisplayName(userMap[pg.usuario_id], "Funcionário");
       listCard.append(
         el("div", { class: "item-row" }, [
           el("div", { class: "item-top" }, [
-            el("strong", { text: `${userMap[pg.usuario_id]?.nome || "Funcionário"} — ${pg.tipo_pagamento}` }),
+            el("strong", { text: `${nomeFunc} — ${pg.tipo_pagamento}` }),
             el("span", { class: "badge badge-success", text: formatMoney(pg.valor) })
           ]),
           el("div", { class: "page-subtitle", text: `Data: ${formatDateBR(pg.data_pagamento)}` })
