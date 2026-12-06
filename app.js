@@ -195,6 +195,48 @@ function formatMoney(val) {
   return Number(val || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 }
 
+function formatMoneyInputStr(raw) {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (!digits) return "";
+  const num = Number(digits) / 100;
+  return num.toLocaleString("pt-BR", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  });
+}
+
+function parseMoneyInput(val) {
+  if (typeof val === "number") return Number.isFinite(val) ? val : 0;
+  const str = String(val || "").trim();
+  if (!str) return 0;
+  if (str.includes(",")) {
+    const clean = str.replace(/\./g, "").replace(",", ".");
+    const n = Number(clean);
+    return Number.isFinite(n) ? n : 0;
+  }
+  const n = Number(str);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function createMoneyInput({ value = "", placeholder = "0,00", style = "", className = "" } = {}) {
+  const numericVal = Number(value || 0);
+  const initialFormatted = numericVal > 0 ? formatMoneyInputStr(String(Math.round(numericVal * 100))) : "";
+  const inp = el("input", {
+    type: "text",
+    inputMode: "numeric",
+    placeholder,
+    class: className,
+    style,
+    value: initialFormatted
+  });
+
+  inp.addEventListener("input", (e) => {
+    e.target.value = formatMoneyInputStr(e.target.value);
+  });
+
+  return inp;
+}
+
 function formatDateTime(iso) {
   if (!iso) return "Nunca";
   const d = new Date(iso);
@@ -525,7 +567,7 @@ function getTabsForRole() {
       { id: "inicio", label: "🏠 Início" },
       { id: "conferir", label: "📋 Conferir Estoque" },
       { id: "produtos", label: "📦 Consultar Produtos" },
-      { id: "vales", label: "💸 Peguei Dinheiro (Vale)" },
+      { id: "vales", label: "💸 Vale / Adiantamento" },
       { id: "recebimentos", label: "🚚 Recebimentos", badge: pendingDeliveries || null },
       { id: "mensagens", label: "💬 Mensagens & Folgas", badge: unread || null },
       { id: "historico", label: "🕒 Meu Histórico" }
@@ -660,7 +702,6 @@ async function salvarConferenciaProduto(produto, novaQtd) {
     criado_em: nowIso
   });
 
-  // Colunas exatas da tabela movimentacoes_estoque do seu banco
   await supabase.from("movimentacoes_estoque").insert({
     produto_id: produto.id,
     usuario_id: state.profile.id,
@@ -762,8 +803,8 @@ function renderFuncHub(container) {
     },
     {
       icon: "💸",
-      title: "Peguei Dinheiro (Vale)",
-      desc: "Registrar adiantamento para descontar no fim do mês",
+      title: "Vale / Adiantamento",
+      desc: "Registrar dinheiro ou itens pegos para descontar no mês",
       badge: totalVales > 0 ? formatMoney(totalVales) : null,
       tab: "vales"
     },
@@ -848,7 +889,7 @@ function renderFuncVales(container) {
     el("option", { value: "PIX", text: "PIX" }),
     el("option", { value: "Itens", text: "Itens (Coxinha, Pastel, Suco...)" })
   ]);
-  const valInp = el("input", { type: "number", step: "0.01", min: "0.01", placeholder: "Ex: 15.00" });
+  const valInp = createMoneyInput({ placeholder: "0,00" });
   const dataInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
   const obsInp = el("input", { type: "text", placeholder: "Observação (ex: 2 coxinhas, 1 pastel e 1 suco)" });
 
@@ -857,7 +898,7 @@ function renderFuncVales(container) {
     class: "btn btn-primary btn-block",
     text: "Registrar Vale / Adiantamento",
     onClick: async () => {
-      const valor = Number(valInp.value || 0);
+      const valor = parseMoneyInput(valInp.value);
       const tipoVale = meioSel.value;
       if (valor <= 0) {
         showToast("Informe um valor maior que zero.", "error");
@@ -1163,8 +1204,8 @@ function renderFuncHistorico(container) {
 async function abrirModalRecebimento(pedido) {
   const forn = state.fornecedores.find((f) => f.id === pedido.fornecedor_id);
   openModal(`Confirmar Recebimento — ${forn?.nome || "Fornecedor"}`, (body) => {
-    const cobradoInput = el("input", { type: "number", step: "0.01", min: "0", value: pedido.valor_total || "0" });
-    const pagoInput = el("input", { type: "number", step: "0.01", min: "0", value: pedido.valor_pago || "0" });
+    const cobradoInput = createMoneyInput({ value: pedido.valor_total || 0, placeholder: "0,00" });
+    const pagoInput = createMoneyInput({ value: pedido.valor_pago || 0, placeholder: "0,00" });
     const obsInput = el("input", { type: "text", placeholder: "Ex: Tudo certo / Faltou 2 caixas" });
 
     const btnConfirm = el("button", {
@@ -1174,8 +1215,8 @@ async function abrirModalRecebimento(pedido) {
       onClick: async () => {
         const { error } = await supabase.rpc("confirmar_recebimento_pedido_v2", {
           p_pedido_id: pedido.id,
-          p_valor_cobrado: Number(cobradoInput.value || 0),
-          p_valor_pago_agora: Number(pagoInput.value || 0),
+          p_valor_cobrado: parseMoneyInput(cobradoInput.value),
+          p_valor_pago_agora: parseMoneyInput(pagoInput.value),
           p_observacao: obsInput.value.trim() || null
         });
 
@@ -1247,7 +1288,7 @@ function renderRecebimentos(container) {
   }
 }
 
-// ==================== COMPRADOR & COMPRAS EM MERCADO (SIMPLIFICADO) ====================
+// ==================== COMPRADOR & COMPRAS EM MERCADO ====================
 function renderCompradorHub(container) {
   const lowItems = state.produtos.filter((p) => p.ativo !== false && isLowStock(p));
   container.append(
@@ -1440,7 +1481,7 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
     }
   }
 
-  // Bloco final: Mercado + Valor Total + Forma de Pagamento
+  // Bloco final: Mercado + Valor Total + Forma de Pagamento + Parcelamento
   const finCard = el("div", { class: "card", style: "margin-top: 1rem; border: 2px solid var(--primary);" }, [
     el("h3", { class: "card-title", style: "font-size:1.15rem;", text: "💳 Finalizar Compra (Mercado e Pagamento)" })
   ]);
@@ -1492,11 +1533,8 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
     }
   });
 
-  const totalInput = el("input", {
-    type: "number",
-    step: "0.01",
-    min: "0",
-    placeholder: "Ex: 120.50",
+  const totalInput = createMoneyInput({
+    placeholder: "0,00",
     style: "font-size:1.1rem; font-weight:700;"
   });
 
@@ -1505,6 +1543,14 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
     el("option", { value: "Cartão", text: "Cartão" }),
     el("option", { value: "Dinheiro", text: "Dinheiro" }),
     ...state.formasPagamento.map((fp) => el("option", { value: fp.nome, text: fp.nome }))
+  ]);
+
+  const parcelasSelect = el("select", { style: "font-size:1.05rem;" }, [
+    el("option", { value: "1", text: "1x (À vista)" }),
+    ...Array.from({ length: 11 }, (_, i) => {
+      const n = i + 2;
+      return el("option", { value: String(n), text: `${n}x` });
+    })
   ]);
 
   const btnFinalizar = el("button", {
@@ -1523,12 +1569,13 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
       const localEl = $("#compra-local-select");
       const localId = localEl?.value || null;
       const localNome = localEl?.selectedOptions?.[0]?.getAttribute("data-nome") || null;
-      const valorTotal = Number(totalInput.value || 0);
+      const valorTotal = parseMoneyInput(totalInput.value);
       const metodoEscolhido = pgtoSelect.value || "PIX";
+      const qtdParcelas = Number(parcelasSelect.value || 1);
 
       const ok = await confirmAction({
         title: "Confirmar Compra",
-        message: `Confirmar compra de ${selectedItems.length} item(ns)${localNome ? ` em ${localNome}` : ""} no valor de ${formatMoney(valorTotal)}?`,
+        message: `Confirmar compra de ${selectedItems.length} item(ns)${localNome ? ` em ${localNome}` : ""} no valor de ${formatMoney(valorTotal)} (${qtdParcelas}x)?`,
         confirmLabel: "Confirmar"
       });
       if (!ok) return;
@@ -1539,7 +1586,8 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
           comprador_id: state.profile.id,
           valor_total: valorTotal,
           forma_pagamento: metodoEscolhido,
-          observacao: `Pagamento: ${metodoEscolhido}`,
+          parcelas: qtdParcelas,
+          observacao: `Pagamento: ${metodoEscolhido} (${qtdParcelas}x)`,
           local_compra_id: localId || null,
           local_compra_nome: localNome,
           criado_em: new Date().toISOString()
@@ -1553,7 +1601,6 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
       }
 
       if (compraCriada?.id) {
-        // Grava cada item com a coluna exata 'quantidade_comprada'
         for (const prod of selectedItems) {
           await supabase.from("itens_compra").insert({
             compra_id: compraCriada.id,
@@ -1564,7 +1611,6 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
           });
         }
 
-        // Também registra na tabela 'pagamentos' se existir uma forma_pagamento correspondente
         const fpMatch = state.formasPagamento.find(
           (f) => (f.nome || "").toLowerCase() === metodoEscolhido.toLowerCase()
         ) || state.formasPagamento.find(
@@ -1601,9 +1647,10 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
     localFilterRow,
     el("div", { class: "form-group" }, [el("label", { text: "Qual mercado?" }), localSelect]),
     el("div", { class: "form-group", style: "display:flex; gap:0.5rem; align-items:center;" }, [newLocalInput, btnAddLocal]),
-    el("div", { class: "grid-2" }, [
+    el("div", { class: "grid-3" }, [
       el("div", { class: "form-group" }, [el("label", { text: "Valor Total Pago (R$)" }), totalInput]),
-      el("div", { class: "form-group" }, [el("label", { text: "Como Pagou?" }), pgtoSelect])
+      el("div", { class: "form-group" }, [el("label", { text: "Como Pagou?" }), pgtoSelect]),
+      el("div", { class: "form-group" }, [el("label", { text: "Parcelamento" }), parcelasSelect])
     ]),
     btnFinalizar
   );
@@ -1624,14 +1671,15 @@ function renderAdminComprasMercado(container) {
   } else {
     for (const c of state.compras.slice(0, 15)) {
       const compradorNome = getUserDisplayName(userMap[c.comprador_id], "Equipe");
+      const parc = Number(c.parcelas || 1);
       histCard.append(
         el("div", { class: "item-row" }, [
           el("div", { class: "item-top" }, [
             el("div", {}, [
-              el("strong", { text: `${formatMoney(c.valor_total)} • ${c.local_compra_nome || "Mercado não informado"}` }),
+              el("strong", { text: `${formatMoney(c.valor_total)} (${parc}x) • ${c.local_compra_nome || "Mercado não informado"}` }),
               el("div", { class: "page-subtitle", text: `${formatDateTime(c.criado_em)} • Por: ${compradorNome}` })
             ]),
-            el("span", { class: "badge badge-success", text: getCompraFormaPagamento(c) })
+            el("span", { class: "badge badge-success", text: `${getCompraFormaPagamento(c)} • ${parc}x` })
           ])
         ])
       );
@@ -1650,14 +1698,15 @@ function renderCompradorHistorico(container) {
   }
 
   for (const c of minhas) {
+    const parc = Number(c.parcelas || 1);
     container.append(
       el("div", { class: "item-row" }, [
         el("div", { class: "item-top" }, [
           el("div", {}, [
-            el("strong", { text: formatMoney(c.valor_total) }),
+            el("strong", { text: `${formatMoney(c.valor_total)} (${parc}x)` }),
             el("div", { class: "page-subtitle", text: `${formatDateTime(c.criado_em)} • Mercado: ${c.local_compra_nome || "Não informado"}` })
           ]),
-          el("span", { class: "badge badge-success", text: getCompraFormaPagamento(c) })
+          el("span", { class: "badge badge-success", text: `${getCompraFormaPagamento(c)} • ${parc}x` })
         ])
       ])
     );
@@ -1770,11 +1819,9 @@ function formatWhatsAppOrderMessage(fornecedor, itens) {
 
 function abrirModalPagamentoFornecedor(fornecedor) {
   openModal(`Pagar / Abater — ${fornecedor.nome}`, (body) => {
-    const valInput = el("input", {
-      type: "number",
-      step: "0.01",
-      min: "0.01",
-      value: String(fornecedor.saldo_devedor || "")
+    const valInput = createMoneyInput({
+      value: fornecedor.saldo_devedor || 0,
+      placeholder: "0,00"
     });
     const metodoSelect = el("select", {}, [
       el("option", { value: "PIX", text: "PIX" }),
@@ -1788,7 +1835,7 @@ function abrirModalPagamentoFornecedor(fornecedor) {
       class: "btn btn-success btn-block",
       text: "Confirmar Pagamento",
       onClick: async () => {
-        const pago = Number(valInput.value || 0);
+        const pago = parseMoneyInput(valInput.value);
         if (pago <= 0) {
           showToast("Informe um valor maior que zero.", "error");
           return;
@@ -1804,7 +1851,6 @@ function abrirModalPagamentoFornecedor(fornecedor) {
           return;
         }
 
-        // Colunas exatas da tabela pagamentos_fornecedores do seu banco
         const { error: pgErr } = await supabase.from("pagamentos_fornecedores").insert({
           fornecedor_id: fornecedor.id,
           valor: pago,
@@ -1843,7 +1889,6 @@ function renderAdminFornecedores(container) {
     ])
   );
 
-  // Cadastro de Fornecedor usando a coluna real 'whatsapp'
   const addCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Novo Fornecedor" })]);
   const nomeInput = el("input", { type: "text", placeholder: "Nome do fornecedor" });
   const telInput = el("input", { type: "tel", placeholder: "Ex: 73999999999" });
@@ -1940,7 +1985,6 @@ function renderAdminFornecedores(container) {
         if (!ok) return;
         const { error } = await supabase.from("fornecedores").delete().eq("id", f.id);
         if (error) {
-          // Se houver pedidos ligados (FK 23503), desativa o fornecedor mantendo o histórico
           if (error.code === "23503") {
             const { error: softErr } = await supabase
               .from("fornecedores")
@@ -2030,7 +2074,6 @@ function renderAdminFornecedores(container) {
             .maybeSingle();
 
           if (ped?.id) {
-            // Usa a coluna exata 'quantidade_solicitada' de itens_pedido_fornecedor
             for (const x of chosen) {
               await supabase.from("itens_pedido_fornecedor").insert({
                 pedido_id: ped.id,
@@ -2065,7 +2108,7 @@ function renderAdminFornecedores(container) {
   renderRecebimentos(container);
 }
 
-// ==================== NOVA ABA ADMIN: FUNCIONÁRIOS (VALES, PAGAMENTOS, MENSAGENS, FOLGAS) ====================
+// ==================== ABA ADMIN: FUNCIONÁRIOS (VALES, PAGAMENTOS, MENSAGENS, FOLGAS) ====================
 function renderAdminFuncionariosPainel(container) {
   const funcionarios = state.usuarios.filter((u) => u.perfil !== "admin");
   const userMap = Object.fromEntries(state.usuarios.map((u) => [u.id, u]));
@@ -2125,7 +2168,7 @@ function renderAdminFuncionariosPainel(container) {
     )
   ]);
   const tipoSel = el("select", {}, [
-    el("option", { value: "VALE", text: "Vale / Dinheiro Adiantado (Abater no mês)" }),
+    el("option", { value: "VALE", text: "Vale / Adiantamento (Abater no mês)" }),
     el("option", { value: "SALARIO", text: "Salário" }),
     el("option", { value: "DIARIA", text: "Diária" }),
     el("option", { value: "BONUS", text: "Bônus" })
@@ -2136,7 +2179,7 @@ function renderAdminFuncionariosPainel(container) {
     el("option", { value: "Itens", text: "Itens (Coxinha, Pastel, Suco...)" }),
     el("option", { value: "Cartão", text: "Cartão" })
   ]);
-  const valInp = el("input", { type: "number", step: "0.01", min: "0.01", placeholder: "Valor (R$)" });
+  const valInp = createMoneyInput({ placeholder: "0,00" });
   const dataInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
   const obsInp = el("input", { type: "text", placeholder: "Observação (ex: 2 coxinhas, 1 pastel e 1 suco)" });
 
@@ -2145,7 +2188,8 @@ function renderAdminFuncionariosPainel(container) {
     class: "btn btn-success btn-block",
     text: "Registrar Lançamento",
     onClick: async () => {
-      if (!funcSel.value || Number(valInp.value || 0) <= 0) {
+      const valor = parseMoneyInput(valInp.value);
+      if (!funcSel.value || valor <= 0) {
         showToast("Selecione o funcionário e informe um valor válido.", "error");
         return;
       }
@@ -2153,9 +2197,9 @@ function renderAdminFuncionariosPainel(container) {
         usuario_id: funcSel.value,
         tipo_pagamento: tipoSel.value,
         forma_pagamento: meioSel.value,
-        valor: Number(valInp.value),
+        valor,
         data_pagamento: dataInp.value || new Date().toISOString().slice(0, 10),
-        observacao: obsInp.value.trim() || null,
+        observacao: obsInp.value.trim() || (meioSel.value === "Itens" ? "Pegou itens" : null),
         status: tipoSel.value === "VALE" ? "ABATER" : "PAGO",
         registrado_por: state.profile.id
       });
@@ -2175,13 +2219,13 @@ function renderAdminFuncionariosPainel(container) {
     el("div", { class: "form-group" }, [el("label", { text: "Funcionário" }), funcSel]),
     el("div", { class: "grid-2" }, [
       el("div", { class: "form-group" }, [el("label", { text: "Tipo" }), tipoSel]),
-      el("div", { class: "form-group" }, [el("label", { text: "Meio" }), meioSel])
+      el("div", { class: "form-group" }, [el("label", { text: "O que pegou / Meio" }), meioSel])
     ]),
     el("div", { class: "grid-2" }, [
       el("div", { class: "form-group" }, [el("label", { text: "Valor (R$)" }), valInp]),
       el("div", { class: "form-group" }, [el("label", { text: "Data" }), dataInp])
     ]),
-    el("div", { class: "form-group" }, [el("label", { text: "Observação" }), obsInp]),
+    el("div", { class: "form-group" }, [el("label", { text: "Observação (especifique os itens ou motivo)" }), obsInp]),
     btnLancarPag
   );
 
@@ -2511,13 +2555,13 @@ function renderAdminProdutos(container) {
   }
 }
 
-// ==================== ABA ADMIN: FINANCEIRO, FECHAMENTO DE CAIXA & FORNECEDORES ====================
+// ==================== ABA ADMIN: FINANCEIRO, FECHAMENTO DE CAIXA & CARTÃO ====================
 function getAllMoneyMovements() {
   const fornMap = Object.fromEntries(state.fornecedores.map((f) => [f.id, f]));
   const userMap = Object.fromEntries(state.usuarios.map((u) => [u.id, u]));
   const items = [];
 
-  // Entradas do Fechamento de Caixa
+  // Entradas do Fechamento de Caixa e Entradas Diretas por Cartão
   for (const fc of state.fechamentosCaixa) {
     const periodoLabel = fc.data_inicio === fc.data_fim
       ? formatDateBR(fc.data_inicio)
@@ -2536,7 +2580,7 @@ function getAllMoneyMovements() {
     if (Number(fc.valor_cartao || 0) > 0) {
       items.push({
         tipo: "ENTRADA",
-        origem: "Entrada Caixa (Cartão)",
+        origem: "Entrada Cartão",
         descricao: `${periodoLabel}${fc.observacao ? ` • ${fc.observacao}` : ""}`,
         valor: Number(fc.valor_cartao),
         metodo: "cartao",
@@ -2558,9 +2602,10 @@ function getAllMoneyMovements() {
   // Saídas: Compras em Mercado
   for (const c of state.compras) {
     const metodoStr = getCompraFormaPagamento(c);
+    const parc = Number(c.parcelas || 1);
     items.push({
       tipo: "SAIDA",
-      origem: "Compra em Mercado",
+      origem: `Compra em Mercado (${parc}x)`,
       descricao: `${c.local_compra_nome || "Mercado"} • Por ${getUserDisplayName(userMap[c.comprador_id], "Equipe")}`,
       valor: Number(c.valor_total || 0),
       metodo: classifyMethod(metodoStr),
@@ -2594,9 +2639,151 @@ function getAllMoneyMovements() {
     });
   }
 
-
   items.sort((a, b) => new Date(b.data || 0).getTime() - new Date(a.data || 0).getTime());
   return items;
+}
+
+async function registrarEntradaCartaoDireta({ valor, dataRef, observacao }) {
+  const d = dataRef || new Date().toISOString().slice(0, 10);
+  const { error } = await supabase.from("fechamentos_caixa").insert({
+    data_inicio: d,
+    data_fim: d,
+    valor_dinheiro: 0,
+    valor_cartao: valor,
+    valor_pix: 0,
+    observacao: observacao?.trim() || "Entrada direta por cartão",
+    registrado_por: state.profile.id
+  });
+  if (error) {
+    showToast(`Erro ao registrar entrada por cartão: ${error.message}`, "error");
+    return false;
+  }
+  showToast("Entrada por cartão registrada!", "success");
+  await loadAllData();
+  return true;
+}
+
+function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldoCartao) {
+  const entryCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "➕ Adicionar Entrada por Cartão" })
+  ]);
+
+  const valCartaoInp = createMoneyInput({ placeholder: "1.000,00" });
+  const dtCartaoInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+  const obsCartaoInp = el("input", { type: "text", placeholder: "Observação (ex: Vendas na maquininha)" });
+
+  const btnAddCartao = el("button", {
+    type: "button",
+    class: "btn btn-success btn-block",
+    text: "✓ Lançar Entrada no Cartão",
+    onClick: async () => {
+      const valor = parseMoneyInput(valCartaoInp.value);
+      if (valor <= 0) {
+        showToast("Informe um valor maior que zero.", "error");
+        return;
+      }
+      const ok = await registrarEntradaCartaoDireta({
+        valor,
+        dataRef: dtCartaoInp.value,
+        observacao: obsCartaoInp.value
+      });
+      if (ok) {
+        valCartaoInp.value = "";
+        obsCartaoInp.value = "";
+        renderMain();
+      }
+    }
+  });
+
+  entryCard.append(
+    el("div", { class: "grid-2" }, [
+      el("div", { class: "form-group" }, [el("label", { text: "Valor de Entrada (R$)" }), valCartaoInp]),
+      el("div", { class: "form-group" }, [el("label", { text: "Data" }), dtCartaoInp])
+    ]),
+    el("div", { class: "form-group" }, [el("label", { text: "Observação" }), obsCartaoInp]),
+    btnAddCartao
+  );
+
+  const infoCards = el("div", { class: "stats-grid" }, [
+    el("div", { class: "stat-box" }, [
+      el("div", { class: "stat-label", text: "Entrada (Cartão)" }),
+      el("div", { class: "stat-value", style: "color:var(--success);", text: formatMoney(entCartao) })
+    ]),
+    el("div", { class: "stat-box" }, [
+      el("div", { class: "stat-label", text: "Saída (Cartão)" }),
+      el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(saiCartao) })
+    ]),
+    el("div", { class: "stat-box" }, [
+      el("div", { class: "stat-label", text: "Saldo (Entrada − Saída)" }),
+      el("div", {
+        class: "stat-value",
+        style: `color:${saldoCartao >= 0 ? "var(--success)" : "var(--danger)"};`,
+        text: formatMoney(saldoCartao)
+      })
+    ])
+  ]);
+
+  const canvasEl = el("canvas", { id: "chart-cartao-financeiro", style: "max-height: 280px;" });
+  const chartCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "📈 Gráfico — Cartão (Entrada, Saída e Saldo)" }),
+    canvasEl
+  ]);
+
+  container.append(entryCard, infoCards, chartCard);
+
+  if (typeof window.Chart === "function") {
+    state.charts.cartaoChart = new window.Chart(canvasEl.getContext("2d"), {
+      type: "bar",
+      data: {
+        labels: ["Entrada", "Saída", "Saldo"],
+        datasets: [
+          {
+            label: "Cartão (R$)",
+            data: [entCartao, saiCartao, saldoCartao],
+            backgroundColor: ["#16a34a", "#dc2626", "#2563eb"]
+          }
+        ]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } }
+      }
+    });
+  } else {
+    chartCard.append(
+      el("p", {
+        class: "page-subtitle",
+        style: "margin-top:0.5rem;",
+        text: `Entrada: ${formatMoney(entCartao)} | Saída: ${formatMoney(saiCartao)} | Saldo: ${formatMoney(saldoCartao)}`
+      })
+    );
+  }
+
+  const cartaoMovs = allMovs.filter((m) => m.metodo === "cartao");
+  const movCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "Extrato em Cartão" })]);
+  if (!cartaoMovs.length) {
+    movCard.append(el("p", { class: "page-subtitle", text: "Nenhum lançamento em Cartão até o momento." }));
+  } else {
+    for (const mv of cartaoMovs) {
+      const isIn = mv.tipo === "ENTRADA";
+      movCard.append(
+        el("div", { class: "item-row" }, [
+          el("div", { class: "item-top" }, [
+            el("div", {}, [
+              el("strong", { text: mv.origem }),
+              el("div", { class: "page-subtitle", text: `${mv.descricao} • ${formatDateTime(mv.data)}` })
+            ]),
+            el("span", {
+              class: `badge ${isIn ? "badge-success" : "badge-danger"}`,
+              text: `${isIn ? "+" : "-"} ${formatMoney(mv.valor)}`
+            })
+          ])
+        ])
+      );
+    }
+  }
+  container.append(movCard);
 }
 
 function renderAdminFinanceiro(container) {
@@ -2667,9 +2854,9 @@ function renderAdminFinanceiro(container) {
 
     const dtIni = el("input", { type: "date", value: hoje });
     const dtFim = el("input", { type: "date", value: hoje });
-    const inDinheiro = el("input", { type: "number", step: "0.01", min: "0", placeholder: "0.00" });
-    const inCartao = el("input", { type: "number", step: "0.01", min: "0", placeholder: "0.00" });
-    const inPix = el("input", { type: "number", step: "0.01", min: "0", placeholder: "0.00" });
+    const inDinheiro = createMoneyInput({ placeholder: "0,00" });
+    const inCartao = createMoneyInput({ placeholder: "0,00" });
+    const inPix = createMoneyInput({ placeholder: "0,00" });
     const inObs = el("input", { type: "text", placeholder: "Observação (ex: Movimento sexta-feira)" });
 
     const btnSalvarCaixa = el("button", {
@@ -2677,9 +2864,9 @@ function renderAdminFinanceiro(container) {
       class: "btn btn-success btn-block",
       text: "✓ Registrar Fechamento de Caixa",
       onClick: async () => {
-        const vDin = Number(inDinheiro.value || 0);
-        const vCar = Number(inCartao.value || 0);
-        const vPix = Number(inPix.value || 0);
+        const vDin = parseMoneyInput(inDinheiro.value);
+        const vCar = parseMoneyInput(inCartao.value);
+        const vPix = parseMoneyInput(inPix.value);
 
         if (vDin + vCar + vPix <= 0) {
           showToast("Informe pelo menos um valor maior que zero (Dinheiro, Cartão ou PIX).", "error");
@@ -2771,9 +2958,11 @@ function renderAdminFinanceiro(container) {
       }
     }
     container.append(histCaixaCard);
+  } else if (state.financeSubTab === "cartao") {
+    renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldoCartao);
   } else {
     const filteredMovs = allMovs.filter((m) => m.metodo === state.financeSubTab);
-    const tabNames = { cartao: "Cartão", pix: "PIX", dinheiro: "Dinheiro" };
+    const tabNames = { pix: "PIX", dinheiro: "Dinheiro" };
     const ent = sumBy(state.financeSubTab, "ENTRADA");
     const sai = sumBy(state.financeSubTab, "SAIDA");
 
