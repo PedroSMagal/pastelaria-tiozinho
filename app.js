@@ -41,7 +41,7 @@ const state = {
     localSort: "frequencia",
     fornecedorSearch: ""
   },
-  // Carrinho do comprador
+  // Carrinho de compras (Comprador e Admin)
   compraCart: {} // { [produtoId]: { checked: boolean, qty: number, unitPrice: number } }
 };
 
@@ -220,7 +220,7 @@ function isLowStock(p) {
 function getAllSubgrupos() {
   const set = new Set(["Geral"]);
   for (const p of state.produtos) {
-    set.add(getSubgrupo(p));
+    if (p.ativo !== false) set.add(getSubgrupo(p));
   }
   return Array.from(set).sort((a, b) => a.localeCompare(b, "pt-BR"));
 }
@@ -517,10 +517,12 @@ function getTabsForRole() {
     ];
   }
 
-  // Administrador (sem "Aprovar Compras", com "Equipe")
+  // Administrador (inclui Compras Mercado e Produtos com exclusão)
   const overdueCount = getPendingDeliveries().filter(isOverOneDay).length;
+  const lowCount = state.produtos.filter((p) => p.ativo !== false && isLowStock(p)).length;
   return [
     { id: "inicio", label: "🏠 Início", badge: overdueCount || null },
+    { id: "compras_mercado", label: "🛒 Compras Mercado", badge: lowCount || null },
     { id: "fornecedores", label: "🏭 Fornecedores", badge: overdueCount || null },
     { id: "equipe", label: "👥 Equipe & Folgas" },
     { id: "produtos", label: "📦 Produtos" },
@@ -579,6 +581,7 @@ function renderMain() {
 
   // Admin
   if (state.activeTab === "inicio") return renderAdminHub(container);
+  if (state.activeTab === "compras_mercado") return renderAdminComprasMercado(container);
   if (state.activeTab === "fornecedores") return renderAdminFornecedores(container);
   if (state.activeTab === "equipe") return renderAdminEquipe(container);
   if (state.activeTab === "produtos") return renderAdminProdutos(container);
@@ -640,6 +643,49 @@ async function salvarConferenciaProduto(produto, novaQtd) {
   });
 
   showToast(`Estoque de "${produto.nome}" atualizado para ${qtdNum}!`, "success");
+  await loadAllData();
+  renderNav();
+  renderMain();
+}
+
+async function excluirProduto(produto) {
+  const ok = await confirmAction({
+    title: "Excluir Produto",
+    message: `Deseja realmente excluir o produto "${produto.nome}"?`,
+    confirmLabel: "Excluir",
+    cancelLabel: "Cancelar",
+    danger: true
+  });
+  if (!ok) return;
+
+  const { error } = await supabase.from("produtos").delete().eq("id", produto.id);
+
+  if (error) {
+    // Se já houver conferências/compras vinculadas por chave estrangeira, faz desativação lógica
+    if (error.code === "23503") {
+      const { error: softErr } = await supabase
+        .from("produtos")
+        .update({ ativo: false, atualizado_em: new Date().toISOString() })
+        .eq("id", produto.id);
+
+      if (softErr) {
+        showToast(`Erro ao remover produto: ${softErr.message}`, "error");
+        return;
+      }
+      delete state.compraCart[produto.id];
+      showToast(`Produto "${produto.nome}" removido da lista ativa (histórico preservado).`, "success");
+      await loadAllData();
+      renderNav();
+      renderMain();
+      return;
+    }
+
+    showToast(`Erro ao excluir produto: ${error.message}`, "error");
+    return;
+  }
+
+  delete state.compraCart[produto.id];
+  showToast(`Produto "${produto.nome}" excluído!`, "success");
   await loadAllData();
   renderNav();
   renderMain();
@@ -1053,7 +1099,7 @@ function renderRecebimentos(container) {
   }
 }
 
-// ==================== PERFIL COMPRADOR ====================
+// ==================== PERFIL COMPRADOR & COMPRAS EM MERCADO (COMPRADOR + ADMIN) ====================
 function renderCompradorHub(container) {
   const lowItems = state.produtos.filter((p) => p.ativo !== false && isLowStock(p));
   container.append(
@@ -1161,21 +1207,43 @@ async function adicionarNovoLocalCompra(nome) {
   return data;
 }
 
-function renderCompradorLista(container, { onlyLow }) {
+function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) {
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", {
           class: "page-title",
-          text: onlyLow ? "Lista de Mercado (Automática)" : "Consultar Produtos para Compra"
+          text: onlyLow ? "Lista de Mercado (Automática)" : "Todos os Produtos para Compra"
         }),
         el("p", {
           class: "page-subtitle",
           text: onlyLow
-            ? "Itens abaixo do limite mínimo entram automaticamente sem aprovação"
+            ? "Itens abaixo do limite mínimo entram automaticamente"
             : "Selecione qualquer produto para incluir na compra mesmo tendo saldo"
         })
-      ])
+      ]),
+      showAdminSubtabs
+        ? el("div", { style: "display:flex; gap:0.4rem; flex-wrap:wrap;" }, [
+            el("button", {
+              type: "button",
+              class: `btn btn-sm ${onlyLow ? "btn-primary" : "btn-outline"}`,
+              text: "🛒 Lista Automática",
+              onClick: () => {
+                state.adminMarketMode = "low";
+                renderMain();
+              }
+            }),
+            el("button", {
+              type: "button",
+              class: `btn btn-sm ${!onlyLow ? "btn-primary" : "btn-outline"}`,
+              text: "🔎 Todos os Produtos",
+              onClick: () => {
+                state.adminMarketMode = "all";
+                renderMain();
+              }
+            })
+          ])
+        : null
     ])
   );
 
@@ -1311,7 +1379,7 @@ function renderCompradorLista(container, { onlyLow }) {
     }
   }
 
-  // Finalização e Pagamento Múltiplo
+  // Finalização e Pagamento
   const finCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "💳 Finalizar Compra e Pagamento" })]);
   const totalInput = el("input", { type: "number", step: "0.01", min: "0", placeholder: "0.00" });
   const pgtoSelect = el("select", {}, [
@@ -1329,7 +1397,7 @@ function renderCompradorLista(container, { onlyLow }) {
     text: "✓ Confirmar Compra e Atualizar Estoque",
     onClick: async () => {
       const selectedItems = state.produtos
-        .filter((p) => state.compraCart[p.id]?.checked && Number(state.compraCart[p.id]?.qty || 0) > 0)
+        .filter((p) => p.ativo !== false && state.compraCart[p.id]?.checked && Number(state.compraCart[p.id]?.qty || 0) > 0)
         .map((p) => ({
           produto: p,
           qty: Number(state.compraCart[p.id].qty),
@@ -1417,6 +1485,37 @@ function renderCompradorLista(container, { onlyLow }) {
   container.append(finCard);
 }
 
+function renderAdminComprasMercado(container) {
+  const mode = state.adminMarketMode || "low";
+  renderCompradorLista(container, { onlyLow: mode === "low", showAdminSubtabs: true });
+
+  // Histórico recente de compras em mercado
+  const userMap = Object.fromEntries(state.usuarios.map((u) => [u.id, u]));
+  const histCard = el("div", { class: "card", style: "margin-top:1rem;" }, [
+    el("h3", { class: "card-title", text: "🧾 Últimas Compras Realizadas em Mercado" })
+  ]);
+
+  if (!state.compras.length) {
+    histCard.append(el("p", { class: "page-subtitle", text: "Nenhuma compra registrada ainda." }));
+  } else {
+    for (const c of state.compras.slice(0, 15)) {
+      const compradorNome = getUserDisplayName(userMap[c.comprador_id], "Equipe");
+      histCard.append(
+        el("div", { class: "item-row" }, [
+          el("div", { class: "item-top" }, [
+            el("div", {}, [
+              el("strong", { text: `${formatMoney(c.valor_total)} • ${c.local_compra_nome || "Local não informado"}` }),
+              el("div", { class: "page-subtitle", text: `${formatDateTime(c.criado_em)} • Por: ${compradorNome}` })
+            ]),
+            el("span", { class: "badge badge-success", text: c.forma_pagamento || "Pago" })
+          ])
+        ])
+      );
+    }
+  }
+  container.append(histCard);
+}
+
 function renderCompradorHistorico(container) {
   const minhas = state.compras.filter((c) => c.comprador_id === state.profile.id);
   container.append(el("h2", { class: "page-title", style: "margin-bottom:0.85rem;", text: "Compras Feitas" }));
@@ -1455,7 +1554,17 @@ function renderAdminHub(container) {
       el("div", {}, [
         el("h2", { class: "page-title", text: "Painel do Administrador" }),
         el("p", { class: "page-subtitle", text: "Visão geral da Pastelaria do Tiozinho" })
-      ])
+      ]),
+      el("button", {
+        type: "button",
+        class: "btn btn-primary btn-sm",
+        text: "🛒 Fazer Compra em Mercado",
+        onClick: () => {
+          state.activeTab = "compras_mercado";
+          renderNav();
+          renderMain();
+        }
+      })
     ])
   );
 
@@ -2041,7 +2150,7 @@ function renderAdminProdutos(container) {
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "Produtos e Subgrupos" }),
-        el("p", { class: "page-subtitle", text: "Cadastre e edite insumos usando subgrupos (Limpeza, Recheio, Embalagem etc.)" })
+        el("p", { class: "page-subtitle", text: "Cadastre, consulte ou exclua insumos por subgrupo (Limpeza, Recheio, Embalagem etc.)" })
       ])
     ])
   );
@@ -2102,7 +2211,20 @@ function renderAdminProdutos(container) {
 
   buildFilterBar(container, { showSort: true, defaultSort: "alfabetica" });
 
-  for (const p of getFilteredProdutos()) {
+  const list = getFilteredProdutos();
+  if (!list.length) {
+    container.append(el("div", { class: "card", text: "Nenhum produto encontrado." }));
+    return;
+  }
+
+  for (const p of list) {
+    const btnDelProd = el("button", {
+      type: "button",
+      class: "btn btn-danger btn-sm",
+      text: "Excluir",
+      onClick: () => excluirProduto(p)
+    });
+
     container.append(
       el("div", { class: `item-row ${isLowStock(p) ? "alert-low" : ""} ${isStale(p) ? "alert-stale" : ""}` }, [
         el("div", { class: "item-top" }, [
@@ -2110,7 +2232,10 @@ function renderAdminProdutos(container) {
             el("strong", { text: p.nome }),
             el("div", { class: "page-subtitle", text: `Saldo: ${p.quantidade_atual ?? 0} ${p.unidade || "un"} • Mínimo: ${p.limite_minimo ?? 0}` })
           ]),
-          el("span", { class: "badge badge-info", text: getSubgrupo(p) })
+          el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
+            el("span", { class: "badge badge-info", text: getSubgrupo(p) }),
+            btnDelProd
+          ])
         ])
       ])
     );
