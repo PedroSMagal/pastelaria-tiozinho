@@ -1,9 +1,14 @@
 import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
 import { SUPABASE_URL, SUPABASE_ANON_KEY, INTERNAL_EMAIL_DOMAIN } from "./config.js";
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  auth: {
+    persistSession: true,
+    autoRefreshToken: true,
+    detectSessionInUrl: true
+  }
+});
 
-// Cliente secundário sem persistência de sessão para criar novos usuários sem deslogar o Admin
 const adminProvisionClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: {
     persistSession: false,
@@ -12,20 +17,124 @@ const adminProvisionClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   }
 });
 
+// ==================== TEMA MINIMALISTA (CLARO / ESCURO / SISTEMA) ====================
+const THEME_KEY = "pastelaria_theme_pref";
+
+function injectMinimalThemeStyles() {
+  if (document.getElementById("pastelaria-theme-vars")) return;
+  const style = document.createElement("style");
+  style.id = "pastelaria-theme-vars";
+  style.textContent = `
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --border: #e2e8f0;
+      --primary: #d97706;
+      --primary-soft: rgba(217, 119, 6, 0.12);
+      --success: #16a34a;
+      --danger: #dc2626;
+      --danger-soft: rgba(220, 38, 38, 0.10);
+      --warning: #d97706;
+      --info: #2563eb;
+    }
+    html[data-theme="dark"] {
+      --bg: #0b0f17;
+      --surface: #111827;
+      --surface-alt: #1e293b;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --border: #1f2937;
+      --primary: #f59e0b;
+      --primary-soft: rgba(245, 158, 11, 0.14);
+      --success: #22c55e;
+      --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.14);
+      --warning: #fbbf24;
+      --info: #60a5fa;
+      color-scheme: dark;
+    }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+    .card, .item-row, .stat-box, .hub-tile, .modal-box {
+      background: var(--surface) !important;
+      color: var(--text) !important;
+      border-color: var(--border) !important;
+    }
+    .item-row.alert-low {
+      background: var(--danger-soft) !important;
+      border-left: 4px solid var(--danger) !important;
+    }
+    input, select, textarea {
+      background: var(--surface-alt) !important;
+      color: var(--text) !important;
+      border: 1px solid var(--border) !important;
+    }
+    input:focus, select:focus, textarea:focus, button:focus-visible {
+      outline: 2px solid var(--primary) !important;
+      outline-offset: 2px;
+    }
+    .page-subtitle, .stat-label, .hub-tile-desc {
+      color: var(--text-muted) !important;
+    }
+    .cart-divider {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      margin: 1.1rem 0 0.65rem;
+      font-weight: 800;
+      font-size: 0.92rem;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .cart-divider::before, .cart-divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: var(--border);
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+function applyTheme(pref = null) {
+  const saved = pref || localStorage.getItem(THEME_KEY) || "system";
+  if (pref) localStorage.setItem(THEME_KEY, pref);
+  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const resolved = saved === "system" ? (prefersDark ? "dark" : "light") : saved;
+  document.documentElement.setAttribute("data-theme", resolved);
+}
+
+window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener("change", () => {
+  if ((localStorage.getItem(THEME_KEY) || "system") === "system") {
+    applyTheme("system");
+  }
+});
+
+// ==================== STATE ====================
 const state = {
   session: null,
   profile: null,
   activeTab: "inicio",
   adminMarketMode: "low",
-  financeSubTab: "resumo", // resumo | caixa | dinheiro | cartao | pix
+  financeSubTab: "resumo", // resumo | caixa | dinheiro | cartao | pix | dividas
   staleDays: 7,
   produtos: [],
+  categorias: [],
   fornecedores: [],
   pedidosFornecedor: [],
-  necessidades: [],
   locaisCompra: [],
   mensagens: [],
   escalas: [],
+  faltas: [],
+  registrosPonto: [],
+  dividasAdmin: [],
   pagamentosFunc: [],
   pagamentosForn: [],
   pagamentos: [],
@@ -36,19 +145,95 @@ const state = {
   usuarios: [],
   realtimeChannel: null,
   charts: {},
+  schemaCache: {},
   filters: {
     search: "",
     subgrupo: "TODOS",
     sort: "alfabetica",
     localSearch: "",
     localSort: "frequencia",
-    fornecedorSearch: ""
+    fornecedorSearch: "",
+    finDataIni: "",
+    finDataFim: ""
   },
-  // Carrinho simplificado: { [produtoId]: boolean }
-  compraCart: {}
+  // Carrinho: { [produtoId]: timestampDeInclusao } (ordem de colocação no carrinho)
+  compraCart: {},
+  // Draft de pedido por fornecedor: { [fornecedorId]: { [produtoId]: { checked, qty, valorUnit } } }
+  fornecedorOrderDrafts: {}
 };
 
 const $ = (sel) => document.querySelector(sel);
+
+// ==================== CAMADA SEGURA DE SCHEMA / INSERÇÃO ====================
+function extractMissingColumnFromError(err) {
+  const msg = String(err?.message || "");
+  const m1 = msg.match(/Could not find the '([^']+)' column/i);
+  if (m1) return m1[1];
+  const m2 = msg.match(/column "([^"]+)" of relation/i);
+  if (m2) return m2[1];
+  return null;
+}
+
+async function safeDbInsert(table, payload, { returnRow = false } = {}) {
+  const cleanPayload = { ...payload };
+  for (let attempt = 0; attempt < 8; attempt++) {
+    let q = supabase.from(table).insert(cleanPayload);
+    if (returnRow) q = q.select().maybeSingle();
+    const { data, error } = await q;
+    if (!error) return { data, error: null };
+
+    const missingCol = extractMissingColumnFromError(error);
+    if (missingCol && Object.prototype.hasOwnProperty.call(cleanPayload, missingCol)) {
+      delete cleanPayload[missingCol];
+      continue;
+    }
+    return { data: null, error };
+  }
+  return { data: null, error: { message: `Falha ao inserir em ${table}` } };
+}
+
+async function safeDbUpdate(table, payload, matchCol, matchVal) {
+  const cleanPayload = { ...payload };
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const { data, error } = await supabase
+      .from(table)
+      .update(cleanPayload)
+      .eq(matchCol, matchVal)
+      .select()
+      .maybeSingle();
+    if (!error) return { data, error: null };
+
+    const missingCol = extractMissingColumnFromError(error);
+    if (missingCol && Object.prototype.hasOwnProperty.call(cleanPayload, missingCol)) {
+      delete cleanPayload[missingCol];
+      continue;
+    }
+    return { data: null, error };
+  }
+  return { data: null, error: { message: `Falha ao atualizar ${table}` } };
+}
+
+async function runSchemaHealthCheck() {
+  const checks = [
+    { table: "produtos", cols: ["nome", "subgrupo", "emoji", "unidade", "quantidade_atual", "limite_minimo", "ativo", "atualizado_em"] },
+    { table: "compras", cols: ["comprador_id", "valor_total", "forma_pagamento", "parcelas", "local_compra_nome"] },
+    { table: "fornecedores", cols: ["nome", "whatsapp", "saldo_devedor", "recorrencia_pagamento", "proxima_data_pagamento"] },
+    { table: "usuarios", cols: ["username", "nome_completo", "perfil", "forma_pagamento_salario", "valor_base_pagamento", "proxima_data_pagamento"] },
+    { table: "pagamentos_funcionarios", cols: ["usuario_id", "tipo_pagamento", "forma_pagamento", "valor", "valor_bruto", "valor_abatido", "saldo_restante"] },
+    { table: "faltas_funcionarios", cols: ["usuario_id", "data_falta", "justificada", "motivo"] },
+    { table: "registros_ponto", cols: ["usuario_id", "foto_base64", "latitude", "longitude"] },
+    { table: "dividas_admin", cols: ["titulo", "valor_total", "valor_pago", "data_vencimento", "recorrencia", "status"] }
+  ];
+
+  const issues = [];
+  for (const c of checks) {
+    const { error } = await supabase.from(c.table).select(c.cols.join(",")).limit(1);
+    if (error) {
+      issues.push(`${c.table}: ${error.message}`);
+    }
+  }
+  return issues;
+}
 
 // ==================== PWA & NOTIFICAÇÕES ====================
 function registerSW() {
@@ -94,11 +279,13 @@ function triggerDeviceNotification(title, body) {
 function showToast(msg, type = "info") {
   const container = $("#toast-container");
   if (!container) return;
-  const el = document.createElement("div");
-  el.className = `toast ${type}`;
-  el.textContent = msg;
-  container.appendChild(el);
-  setTimeout(() => el.remove(), 3800);
+  const node = document.createElement("div");
+  node.className = `toast ${type}`;
+  node.setAttribute("role", "status");
+  node.setAttribute("aria-live", "polite");
+  node.textContent = msg;
+  container.appendChild(node);
+  setTimeout(() => node.remove(), 4000);
 }
 
 function openModal(title, renderFn) {
@@ -126,7 +313,7 @@ function confirmAction({ title = "Confirmar ação", message, confirmLabel = "Co
       actions.style.display = "flex";
       actions.style.gap = "0.6rem";
       actions.style.justifyContent = "flex-end";
-      actions.style.marginTop = "0.5rem";
+      actions.style.marginTop = "0.65rem";
 
       const btnCancel = document.createElement("button");
       btnCancel.type = "button";
@@ -157,7 +344,13 @@ $("#modal-overlay")?.addEventListener("click", (e) => {
   if (e.target.id === "modal-overlay") closeModal();
 });
 
-// ==================== HELPERS DE DOM & DADOS ====================
+// ==================== HELPERS DE DOM, IHM E FORMATAÇÃO ====================
+let uidCounter = 0;
+function nextFieldId(prefix = "fld") {
+  uidCounter += 1;
+  return `${prefix}-${uidCounter}`;
+}
+
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -175,6 +368,26 @@ function el(tag, attrs = {}, children = []) {
     node.append(typeof c === "string" || typeof c === "number" ? document.createTextNode(String(c)) : c);
   }
   return node;
+}
+
+// Campo acessível seguindo IHM (label for/id associado explicitamente + texto de ajuda opcional)
+function formField(labelText, controlEl, { helpText = "", required = false } = {}) {
+  const id = controlEl.id || nextFieldId("ihm");
+  controlEl.id = id;
+  if (required) controlEl.setAttribute("required", "true");
+
+  const label = el("label", { for: id }, [
+    labelText,
+    required ? el("span", { style: "color:var(--danger); margin-left:2px;", "aria-hidden": "true", text: "*" }) : null
+  ]);
+
+  const group = el("div", { class: "form-group" }, [label, controlEl]);
+  if (helpText) {
+    const helpId = `${id}-help`;
+    controlEl.setAttribute("aria-describedby", helpId);
+    group.append(el("small", { id: helpId, class: "page-subtitle", style: "display:block; margin-top:0.2rem;", text: helpText }));
+  }
+  return group;
 }
 
 function getUserDisplayName(u, fallback = "Usuário") {
@@ -252,8 +465,57 @@ function formatDateBR(dateStr) {
   return `${d}/${m}/${y}`;
 }
 
+function daysUntilDate(dateStr) {
+  if (!dateStr) return null;
+  const clean = String(dateStr).slice(0, 10);
+  const target = new Date(`${clean}T12:00:00`);
+  if (Number.isNaN(target.getTime())) return null;
+  const today = new Date();
+  today.setHours(12, 0, 0, 0);
+  return Math.round((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+}
+
+function computeNextPaymentDate({ recorrencia, diaMes, diaSemana, baseDate = new Date() }) {
+  const d = new Date(baseDate);
+  d.setHours(12, 0, 0, 0);
+  if (recorrencia === "MENSAL_DIA" && diaMes) {
+    const targetDay = Math.min(Math.max(Number(diaMes), 1), 28);
+    const candidate = new Date(d.getFullYear(), d.getMonth(), targetDay, 12, 0, 0);
+    if (candidate < d) {
+      candidate.setMonth(candidate.getMonth() + 1);
+    }
+    return candidate.toISOString().slice(0, 10);
+  }
+  if (recorrencia === "QUINZENAL") {
+    d.setDate(d.getDate() + 14);
+    return d.toISOString().slice(0, 10);
+  }
+  if (recorrencia === "SEMANAL" && diaSemana !== null && diaSemana !== undefined && diaSemana !== "") {
+    const targetDow = Number(diaSemana);
+    const diff = (targetDow - d.getDay() + 7) % 7;
+    d.setDate(d.getDate() + (diff === 0 ? 7 : diff));
+    return d.toISOString().slice(0, 10);
+  }
+  return null;
+}
+
+function formatRecorrenciaLabel(obj) {
+  const rec = obj?.recorrencia_pagamento || "SOB_DEMANDA";
+  const diasSem = ["Domingo", "Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira", "Sexta-feira", "Sábado"];
+  if (rec === "MENSAL_DIA") return `Todo dia ${obj.dia_pagamento || 6} do mês`;
+  if (rec === "QUINZENAL") return "A cada 2 semanas (Quinzenal)";
+  if (rec === "SEMANAL") return `Toda ${diasSem[Number(obj.dia_semana_pagamento ?? 1)]}`;
+  if (rec === "DIARIA") return "Por diária trabalhada";
+  return "Sob demanda / Sem data fixa";
+}
+
 function getSubgrupo(p) {
   return (p.subgrupo && p.subgrupo.trim()) || (p.categoria_nome && p.categoria_nome.trim()) || "Geral";
+}
+
+function getProdutoLabelWithEmoji(p) {
+  const emoji = (p.emoji || "").trim();
+  return emoji ? `${emoji} ${p.nome}` : p.nome;
 }
 
 function isStale(p) {
@@ -268,7 +530,10 @@ function isLowStock(p) {
 }
 
 function getAllSubgrupos() {
-  const set = new Set(["Geral"]);
+  const set = new Set(["Geral", "Recheios", "Massas", "Bebidas", "Limpeza", "Embalagens", "Fritura"]);
+  for (const c of state.categorias) {
+    if (c.ativo !== false && c.nome) set.add(c.nome.trim());
+  }
   for (const p of state.produtos) {
     if (p.ativo !== false) set.add(getSubgrupo(p));
   }
@@ -341,11 +606,12 @@ function getCompraFormaPagamento(c) {
 }
 
 function buildFilterBar(container, { showSort = true, defaultSort = "desatualizado" } = {}) {
-  const bar = el("div", { class: "filter-bar" });
+  const bar = el("div", { class: "filter-bar", role: "search" });
 
   const searchInput = el("input", {
     type: "search",
-    placeholder: "🔍 Pesquisar por nome ou subgrupo...",
+    "aria-label": "Pesquisar por nome ou categoria",
+    placeholder: "🔍 Pesquisar por nome ou categoria...",
     value: state.filters.search,
     onInput: (e) => {
       state.filters.search = e.target.value;
@@ -354,12 +620,13 @@ function buildFilterBar(container, { showSort = true, defaultSort = "desatualiza
   });
 
   const subSelect = el("select", {
+    "aria-label": "Filtrar por categoria",
     onChange: (e) => {
       state.filters.subgrupo = e.target.value;
       renderMain();
     }
   });
-  subSelect.append(el("option", { value: "TODOS", text: "Todos os Subgrupos" }));
+  subSelect.append(el("option", { value: "TODOS", text: "Todas as Categorias" }));
   for (const s of getAllSubgrupos()) {
     subSelect.append(el("option", { value: s, text: s, selected: state.filters.subgrupo === s }));
   }
@@ -369,6 +636,7 @@ function buildFilterBar(container, { showSort = true, defaultSort = "desatualiza
   if (showSort) {
     if (!state.filters.sort) state.filters.sort = defaultSort;
     const sortSelect = el("select", {
+      "aria-label": "Ordenação da lista",
       onChange: (e) => {
         state.filters.sort = e.target.value;
         renderMain();
@@ -382,6 +650,51 @@ function buildFilterBar(container, { showSort = true, defaultSort = "desatualiza
   }
 
   container.append(bar);
+}
+
+// ==================== COMPRESSÃO DE FOTO & GEOLOCALIZAÇÃO (PONTO) ====================
+function compressImageFile(file, maxWidth = 640, quality = 0.65) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Falha ao ler imagem."));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("Imagem inválida."));
+      img.onload = () => {
+        const scale = Math.min(1, maxWidth / (img.width || maxWidth));
+        const w = Math.round((img.width || maxWidth) * scale);
+        const h = Math.round((img.height || maxWidth) * scale);
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL("image/jpeg", quality);
+        resolve(dataUrl);
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function getCurrentPositionPromise() {
+  return new Promise((resolve) => {
+    if (!("geolocation" in navigator)) {
+      resolve(null);
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) =>
+        resolve({
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          precisao: pos.coords.accuracy
+        }),
+      () => resolve(null),
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+    );
+  });
 }
 
 // ==================== CARREGAMENTO DE DADOS ====================
@@ -400,12 +713,15 @@ async function safeSelect(table, orderCol = null, ascending = true) {
 async function loadAllData() {
   const [
     produtos,
+    categorias,
     fornecedores,
     pedidosFornecedor,
-    necessidades,
     locaisCompra,
     mensagens,
     escalas,
+    faltas,
+    registrosPonto,
+    dividasAdmin,
     pagamentosFunc,
     pagamentosForn,
     pagamentos,
@@ -416,12 +732,15 @@ async function loadAllData() {
     usuarios
   ] = await Promise.all([
     safeSelect("produtos", "nome", true),
+    safeSelect("categorias", "nome", true),
     safeSelect("fornecedores", "nome", true),
     safeSelect("pedidos_fornecedor", "criado_em", false),
-    safeSelect("necessidades_compra", "atualizado_em", false),
     safeSelect("locais_compra", "frequencia_uso", false),
     safeSelect("mensagens_equipe", "criado_em", false),
     safeSelect("escalas_folga", "data_folga", true),
+    safeSelect("faltas_funcionarios", "data_falta", false),
+    safeSelect("registros_ponto", "criado_em", false),
+    safeSelect("dividas_admin", "data_vencimento", true),
     safeSelect("pagamentos_funcionarios", "data_pagamento", false),
     safeSelect("pagamentos_fornecedores", "data_pagamento", false),
     safeSelect("pagamentos", "data_pagamento", false),
@@ -433,12 +752,15 @@ async function loadAllData() {
   ]);
 
   state.produtos = produtos;
+  state.categorias = categorias;
   state.fornecedores = fornecedores;
   state.pedidosFornecedor = pedidosFornecedor;
-  state.necessidades = necessidades;
   state.locaisCompra = locaisCompra;
   state.mensagens = mensagens;
   state.escalas = escalas;
+  state.faltas = faltas;
+  state.registrosPonto = registrosPonto;
+  state.dividasAdmin = dividasAdmin;
   state.pagamentosFunc = pagamentosFunc;
   state.pagamentosForn = pagamentosForn;
   state.pagamentos = pagamentos;
@@ -454,7 +776,7 @@ function subscribeRealtime() {
     supabase.removeChannel(state.realtimeChannel);
   }
   state.realtimeChannel = supabase
-    .channel("pastelaria-v2-realtime")
+    .channel("pastelaria-v3-realtime")
     .on("postgres_changes", { event: "INSERT", schema: "public", table: "mensagens_equipe" }, async (payload) => {
       const msg = payload.new;
       const uid = state.profile?.id;
@@ -565,12 +887,13 @@ function getTabsForRole() {
   if (role === "funcionario") {
     return [
       { id: "inicio", label: "🏠 Início" },
+      { id: "ponto", label: "📸 Registrar Entrada" },
       { id: "conferir", label: "📋 Conferir Estoque" },
       { id: "produtos", label: "📦 Consultar Produtos" },
       { id: "vales", label: "💸 Vale / Adiantamento" },
       { id: "recebimentos", label: "🚚 Recebimentos", badge: pendingDeliveries || null },
       { id: "mensagens", label: "💬 Mensagens & Folgas", badge: unread || null },
-      { id: "historico", label: "🕒 Meu Histórico" }
+      { id: "minha_conta", label: "👤 Minha Conta" }
     ];
   }
 
@@ -580,11 +903,12 @@ function getTabsForRole() {
       { id: "inicio", label: "🏠 Início" },
       { id: "lista_mercado", label: "🛒 Lista de Mercado", badge: lowCount || null },
       { id: "consultar_compra", label: "🔎 Todos os Produtos" },
-      { id: "compras_feitas", label: "✅ Compras Feitas" }
+      { id: "compras_feitas", label: "✅ Compras Feitas" },
+      { id: "minha_conta", label: "👤 Minha Conta" }
     ];
   }
 
-  // Administrador
+  // Administrador (Cadastrar Equipe movido para Config)
   const overdueCount = getPendingDeliveries().filter(isOverOneDay).length;
   const lowCount = state.produtos.filter((p) => p.ativo !== false && isLowStock(p)).length;
   return [
@@ -592,9 +916,8 @@ function getTabsForRole() {
     { id: "compras_mercado", label: "🛒 Compras Mercado", badge: lowCount || null },
     { id: "fornecedores", label: "🏭 Fornecedores", badge: overdueCount || null },
     { id: "funcionarios", label: "👷 Funcionários" },
-    { id: "equipe", label: "➕ Cadastrar Equipe" },
     { id: "produtos", label: "📦 Produtos" },
-    { id: "financeiro", label: "💰 Financeiro & Caixa" },
+    { id: "financeiro", label: "💰 Financeiro & Dívidas" },
     { id: "cadastros", label: "⚙️ Config" }
   ];
 }
@@ -608,6 +931,7 @@ function renderNav() {
       {
         type: "button",
         class: `nav-btn ${state.activeTab === t.id ? "active" : ""}`,
+        "aria-current": state.activeTab === t.id ? "page" : null,
         onClick: () => {
           state.activeTab = t.id;
           renderNav();
@@ -630,15 +954,19 @@ function renderMain() {
   const container = $("#main-content");
   container.innerHTML = "";
 
+  if (state.activeTab === "minha_conta") {
+    return renderMinhaConta(container);
+  }
+
   const role = state.profile?.perfil;
   if (role === "funcionario") {
     if (state.activeTab === "inicio") return renderFuncHub(container);
+    if (state.activeTab === "ponto") return renderFuncPontoEntrada(container);
     if (state.activeTab === "conferir") return renderFuncConferir(container);
     if (state.activeTab === "produtos") return renderFuncProdutos(container);
     if (state.activeTab === "vales") return renderFuncVales(container);
     if (state.activeTab === "recebimentos") return renderRecebimentos(container);
     if (state.activeTab === "mensagens") return renderFuncMensagens(container);
-    if (state.activeTab === "historico") return renderFuncHistorico(container);
   }
 
   if (role === "comprador") {
@@ -653,12 +981,149 @@ function renderMain() {
   if (state.activeTab === "compras_mercado") return renderAdminComprasMercado(container);
   if (state.activeTab === "fornecedores") return renderAdminFornecedores(container);
   if (state.activeTab === "funcionarios") return renderAdminFuncionariosPainel(container);
-  if (state.activeTab === "equipe") return renderAdminCadastrarEquipe(container);
   if (state.activeTab === "produtos") return renderAdminProdutos(container);
   if (state.activeTab === "financeiro") return renderAdminFinanceiro(container);
-  if (state.activeTab === "cadastros") return renderAdminCadastros(container);
+  if (state.activeTab === "cadastros") return renderAdminConfig(container);
 
   renderAdminHub(container);
+}
+
+// ==================== MINHA CONTA (NOME, LOGIN, SENHA & TEMA) ====================
+function renderMinhaConta(container) {
+  const prof = state.profile;
+  const currentTheme = localStorage.getItem(THEME_KEY) || "system";
+
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "👤 Minha Conta e Aparência" }),
+        el("p", { class: "page-subtitle", text: "Altere seu nome, login de acesso, senha ou tema do aplicativo" })
+      ])
+    ])
+  );
+
+  // Aparência minimalista
+  const themeCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "🎨 Tema do Aplicativo" })
+  ]);
+  const themeSel = el("select", {}, [
+    el("option", { value: "system", text: "Automático (Seguir sistema do aparelho)", selected: currentTheme === "system" }),
+    el("option", { value: "light", text: "Modo Claro", selected: currentTheme === "light" }),
+    el("option", { value: "dark", text: "Modo Escuro", selected: currentTheme === "dark" })
+  ]);
+  themeSel.addEventListener("change", (e) => {
+    applyTheme(e.target.value);
+    showToast("Tema atualizado!", "success");
+  });
+  themeCard.append(formField("Preferência de exibição", themeSel));
+  container.append(themeCard);
+
+  // Dados cadastrais (Nome e Login)
+  const dadosCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "✏️ Alterar Nome e Login" })
+  ]);
+  const nomeInp = el("input", { type: "text", value: prof.nome_completo || "" });
+  const loginInp = el("input", { type: "text", value: prof.username || "" });
+  const wppInp = el("input", { type: "tel", value: prof.telefone_wpp || "", placeholder: "Ex: 73999999999" });
+
+  const btnSalvarDados = el("button", {
+    type: "button",
+    class: "btn btn-primary btn-block",
+    text: "Salvar Nome e Login",
+    onClick: async () => {
+      const novoNome = nomeInp.value.trim();
+      const novoLogin = loginInp.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
+      if (!novoNome || !novoLogin) {
+        showToast("Preencha o nome e o login.", "error");
+        return;
+      }
+
+      if (novoLogin !== prof.username) {
+        const novoEmail = `${novoLogin}${INTERNAL_EMAIL_DOMAIN}`;
+        const { error: authErr } = await supabase.auth.updateUser({ email: novoEmail });
+        if (authErr) {
+          showToast(`Erro ao atualizar login no Auth: ${authErr.message}`, "error");
+          return;
+        }
+      }
+
+      const { error: upErr } = await safeDbUpdate(
+        "usuarios",
+        {
+          nome_completo: novoNome,
+          username: novoLogin,
+          telefone_wpp: normalizePhoneBR(wppInp.value) || null
+        },
+        "id",
+        prof.id
+      );
+
+      if (upErr) {
+        showToast(`Erro ao atualizar perfil: ${upErr.message}`, "error");
+        return;
+      }
+
+      state.profile.nome_completo = novoNome;
+      state.profile.username = novoLogin;
+      state.profile.telefone_wpp = normalizePhoneBR(wppInp.value) || null;
+      const roleLabel = { admin: "Administrador", comprador: "Comprador", funcionario: "Funcionário" }[prof.perfil] || prof.perfil;
+      $("#user-badge").textContent = `${novoNome} • ${roleLabel}`;
+      showToast("Dados da conta atualizados!", "success");
+      await loadAllData();
+    }
+  });
+
+  dadosCard.append(
+    el("div", { class: "grid-3" }, [
+      formField("Nome completo", nomeInp, { required: true }),
+      formField("Login de acesso", loginInp, { required: true, helpText: "Somente letras minúsculas e números" }),
+      formField("WhatsApp", wppInp)
+    ]),
+    btnSalvarDados
+  );
+  container.append(dadosCard);
+
+  // Alterar Senha
+  const passCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "🔒 Alterar Senha" })
+  ]);
+  const novaSenhaInp = el("input", { type: "password", placeholder: "Nova senha (mín. 6 caracteres)", autocomplete: "new-password" });
+  const confSenhaInp = el("input", { type: "password", placeholder: "Repita a nova senha", autocomplete: "new-password" });
+
+  const btnSalvarSenha = el("button", {
+    type: "button",
+    class: "btn btn-success btn-block",
+    text: "Atualizar Senha",
+    onClick: async () => {
+      const s1 = novaSenhaInp.value;
+      const s2 = confSenhaInp.value;
+      if (s1.length < 6) {
+        showToast("A senha deve ter pelo menos 6 caracteres.", "error");
+        return;
+      }
+      if (s1 !== s2) {
+        showToast("As senhas não conferem.", "error");
+        return;
+      }
+      const { error } = await supabase.auth.updateUser({ password: s1 });
+      if (error) {
+        showToast(`Erro ao trocar senha: ${error.message}`, "error");
+        return;
+      }
+      novaSenhaInp.value = "";
+      confSenhaInp.value = "";
+      showToast("Senha alterada com sucesso!", "success");
+    }
+  });
+
+  passCard.append(
+    el("div", { class: "grid-2" }, [
+      formField("Nova senha", novaSenhaInp, { required: true }),
+      formField("Confirmar nova senha", confSenhaInp, { required: true })
+    ]),
+    btnSalvarSenha
+  );
+  container.append(passCard);
 }
 
 // ==================== AÇÕES DE ESTOQUE, CONFERÊNCIA & EXCLUSÃO ====================
@@ -680,21 +1145,23 @@ async function salvarConferenciaProduto(produto, novaQtd) {
   const anterior = Number(produto.quantidade_atual || 0);
   const nowIso = new Date().toISOString();
 
-  const { error: upErr } = await supabase
-    .from("produtos")
-    .update({
+  const { error: upErr } = await safeDbUpdate(
+    "produtos",
+    {
       quantidade_atual: qtdNum,
       ultima_conferencia_em: nowIso,
       atualizado_em: nowIso
-    })
-    .eq("id", produto.id);
+    },
+    "id",
+    produto.id
+  );
 
   if (upErr) {
     showToast(`Erro ao atualizar estoque: ${upErr.message}`, "error");
     return;
   }
 
-  await supabase.from("conferencias").insert({
+  await safeDbInsert("conferencias", {
     produto_id: produto.id,
     usuario_id: state.profile.id,
     quantidade_anterior: anterior,
@@ -702,7 +1169,7 @@ async function salvarConferenciaProduto(produto, novaQtd) {
     criado_em: nowIso
   });
 
-  await supabase.from("movimentacoes_estoque").insert({
+  await safeDbInsert("movimentacoes_estoque", {
     produto_id: produto.id,
     usuario_id: state.profile.id,
     tipo: "CONFERENCIA",
@@ -733,11 +1200,7 @@ async function excluirProduto(produto) {
 
   if (error) {
     if (error.code === "23503") {
-      const { error: softErr } = await supabase
-        .from("produtos")
-        .update({ ativo: false, atualizado_em: new Date().toISOString() })
-        .eq("id", produto.id);
-
+      const { error: softErr } = await safeDbUpdate("produtos", { ativo: false }, "id", produto.id);
       if (softErr) {
         showToast(`Erro ao remover produto: ${softErr.message}`, "error");
         return;
@@ -770,8 +1233,13 @@ function renderFuncHub(container) {
   const pending = getPendingDeliveries();
   const overdue = pending.filter(isOverOneDay).length;
 
+  const hojeStr = new Date().toISOString().slice(0, 10);
+  const bateuHoje = state.registrosPonto.some(
+    (r) => r.usuario_id === state.profile.id && String(r.criado_em || "").startsWith(hojeStr)
+  );
+
   const meusVales = state.pagamentosFunc.filter(
-    (p) => p.usuario_id === state.profile.id && String(p.tipo_pagamento || "").toUpperCase() === "VALE"
+    (p) => p.usuario_id === state.profile.id && String(p.tipo_pagamento || "").toUpperCase() === "VALE" && p.status !== "ABATIDO"
   );
   const totalVales = meusVales.reduce((acc, v) => acc + Number(v.valor || 0), 0);
 
@@ -784,6 +1252,26 @@ function renderFuncHub(container) {
     ])
   );
 
+  if (!bateuHoje) {
+    container.append(
+      el("div", { class: "card", style: "border-left: 5px solid var(--primary); background: var(--primary-soft);" }, [
+        el("strong", { text: "📸 Você ainda não registrou sua entrada hoje." }),
+        el("div", { style: "margin-top:0.45rem;" }, [
+          el("button", {
+            type: "button",
+            class: "btn btn-primary btn-sm",
+            text: "Registrar Entrada Agora",
+            onClick: () => {
+              state.activeTab = "ponto";
+              renderNav();
+              renderMain();
+            }
+          })
+        ])
+      ])
+    );
+  }
+
   if (overdue > 0) {
     container.append(
       el("div", { class: "card", style: "border-left: 5px solid var(--danger); background: var(--danger-soft);" }, [
@@ -795,9 +1283,16 @@ function renderFuncHub(container) {
 
   const tiles = [
     {
+      icon: "📸",
+      title: "Registrar Entrada",
+      desc: "Tirar foto no local e registrar horário de chegada",
+      badge: bateuHoje ? "Registrado hoje" : "Pendente",
+      tab: "ponto"
+    },
+    {
       icon: "📋",
       title: "Conferir Estoque",
-      desc: "Contar itens por subgrupo e atualizar quantidades",
+      desc: "Contar itens por categoria e atualizar quantidades",
       badge: desatualizados ? `${desatualizados} desat.` : null,
       tab: "conferir"
     },
@@ -811,7 +1306,7 @@ function renderFuncHub(container) {
     {
       icon: "📦",
       title: "Consultar Produtos",
-      desc: "Ver saldos e itens com exclamação (!)",
+      desc: "Ver saldos e produtos com estoque baixo",
       badge: baixos ? `${baixos} baixo` : null,
       tab: "produtos"
     },
@@ -830,11 +1325,11 @@ function renderFuncHub(container) {
       tab: "mensagens"
     },
     {
-      icon: "🕒",
-      title: "Meu Histórico",
-      desc: "Conferências realizadas por você",
+      icon: "👤",
+      title: "Minha Conta",
+      desc: "Mudar nome, login, senha ou modo escuro",
       badge: null,
-      tab: "historico"
+      tab: "minha_conta"
     }
   ];
 
@@ -864,12 +1359,163 @@ function renderFuncHub(container) {
   container.append(grid);
 }
 
+// ==================== REGISTRO DE ENTRADA (FOTO COMPRIMIDA + LOCALIZAÇÃO) ====================
+function renderFuncPontoEntrada(container) {
+  const uid = state.profile.id;
+  const meusPontos = state.registrosPonto.filter((r) => r.usuario_id === uid).slice(0, 15);
+  let compressedDataUrl = "";
+  let geoCoords = null;
+
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "📸 Registro de Entrada" }),
+        el("p", { class: "page-subtitle", text: "Tire uma foto sua no local de trabalho para confirmar o horário e localização" })
+      ])
+    ])
+  );
+
+  const card = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "Registrar Chegada Agora" })
+  ]);
+
+  const fileInput = el("input", {
+    type: "file",
+    accept: "image/*",
+    capture: "user"
+  });
+
+  const previewImg = el("img", {
+    alt: "Prévia da foto de entrada",
+    class: "hidden",
+    style: "max-width: 240px; border-radius: 10px; border: 1px solid var(--border); margin-top: 0.5rem;"
+  });
+
+  const statusGeo = el("div", {
+    class: "page-subtitle",
+    style: "margin-top:0.4rem;",
+    text: "📍 A localização será capturada automaticamente ao tirar a foto."
+  });
+
+  const obsInp = el("input", { type: "text", placeholder: "Observação opcional (ex: Turno da tarde)" });
+
+  fileInput.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      compressedDataUrl = await compressImageFile(file, 520, 0.62);
+      previewImg.src = compressedDataUrl;
+      previewImg.classList.remove("hidden");
+
+      statusGeo.textContent = "📍 Obtendo localização GPS...";
+      geoCoords = await getCurrentPositionPromise();
+      if (geoCoords) {
+        statusGeo.textContent = `📍 Localização capturada (${geoCoords.latitude.toFixed(5)}, ${geoCoords.longitude.toFixed(5)})`;
+      } else {
+        statusGeo.textContent = "📍 Não foi possível obter GPS exato (verifique permissão de localização).";
+      }
+    } catch (err) {
+      showToast(err.message || "Erro ao processar foto.", "error");
+    }
+  });
+
+  const btnEnviarPonto = el("button", {
+    type: "button",
+    class: "btn btn-success btn-block btn-lg",
+    text: "✓ Confirmar Entrada",
+    onClick: async () => {
+      if (!compressedDataUrl) {
+        showToast("Tire uma foto sua no local antes de confirmar a entrada.", "error");
+        return;
+      }
+
+      if (!geoCoords) {
+        geoCoords = await getCurrentPositionPromise();
+      }
+
+      const nowIso = new Date().toISOString();
+      const { error } = await safeDbInsert("registros_ponto", {
+        usuario_id: uid,
+        tipo: "ENTRADA",
+        foto_base64: compressedDataUrl,
+        latitude: geoCoords?.latitude ?? null,
+        longitude: geoCoords?.longitude ?? null,
+        precisao_metros: geoCoords?.precisao ?? null,
+        observacao: obsInp.value.trim() || null,
+        criado_em: nowIso
+      });
+
+      if (error) {
+        showToast(`Erro ao registrar entrada: ${error.message}`, "error");
+        return;
+      }
+
+      compressedDataUrl = "";
+      previewImg.classList.add("hidden");
+      fileInput.value = "";
+      obsInp.value = "";
+      showToast(`Entrada registrada às ${formatDateTime(nowIso)}!`, "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
+
+  card.append(
+    formField("Foto no local (câmera)", fileInput, {
+      required: true,
+      helpText: "A foto é comprimida automaticamente para ocupar pouco espaço."
+    }),
+    previewImg,
+    statusGeo,
+    formField("Observação (opcional)", obsInp),
+    btnEnviarPonto
+  );
+  container.append(card);
+
+  const histCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "🕒 Meus Últimos Registros de Entrada" })
+  ]);
+  if (!meusPontos.length) {
+    histCard.append(el("p", { class: "page-subtitle", text: "Nenhum registro de entrada ainda." }));
+  } else {
+    for (const r of meusPontos) {
+      histCard.append(
+        el("div", { class: "item-row" }, [
+          el("div", { class: "item-top" }, [
+            el("div", { style: "display:flex; gap:0.65rem; align-items:center;" }, [
+              r.foto_base64
+                ? el("img", {
+                    src: r.foto_base64,
+                    alt: "Foto de entrada",
+                    style: "width:48px; height:48px; object-fit:cover; border-radius:8px;"
+                  })
+                : null,
+              el("div", {}, [
+                el("strong", { text: `Entrada: ${formatDateTime(r.criado_em)}` }),
+                el("div", {
+                  class: "page-subtitle",
+                  text: r.latitude && r.longitude
+                    ? `GPS: ${Number(r.latitude).toFixed(5)}, ${Number(r.longitude).toFixed(5)}${r.observacao ? ` • ${r.observacao}` : ""}`
+                    : `Localização não informada${r.observacao ? ` • ${r.observacao}` : ""}`
+                })
+              ])
+            ]),
+            el("span", { class: "badge badge-success", text: "Registrado" })
+          ])
+        ])
+      );
+    }
+  }
+  container.append(histCard);
+}
+
 function renderFuncVales(container) {
   const uid = state.profile.id;
   const meusVales = state.pagamentosFunc.filter(
     (p) => p.usuario_id === uid && String(p.tipo_pagamento || "").toUpperCase() === "VALE"
   );
-  const totalVales = meusVales.reduce((acc, v) => acc + Number(v.valor || 0), 0);
+  const valesEmAberto = meusVales.filter((v) => v.status !== "ABATIDO");
+  const totalVales = valesEmAberto.reduce((acc, v) => acc + Number(v.valor || 0), 0);
 
   container.append(
     el("div", { class: "page-header" }, [
@@ -913,7 +1559,7 @@ function renderFuncVales(container) {
       if (!ok) return;
 
       const obsPadrao = tipoVale === "Itens" ? "Pegou itens" : "Adiantamento registrado pelo funcionário";
-      const { error } = await supabase.from("pagamentos_funcionarios").insert({
+      const { error } = await safeDbInsert("pagamentos_funcionarios", {
         usuario_id: uid,
         tipo_pagamento: "VALE",
         forma_pagamento: tipoVale,
@@ -940,11 +1586,11 @@ function renderFuncVales(container) {
 
   formCard.append(
     el("div", { class: "grid-3" }, [
-      el("div", { class: "form-group" }, [el("label", { text: "O que pegou?" }), meioSel]),
-      el("div", { class: "form-group" }, [el("label", { text: "Valor (R$)" }), valInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Data" }), dataInp])
+      formField("O que pegou?", meioSel, { required: true }),
+      formField("Valor (R$)", valInp, { required: true }),
+      formField("Data", dataInp, { required: true })
     ]),
-    el("div", { class: "form-group" }, [el("label", { text: "Observação (especifique os itens ou motivo)" }), obsInp]),
+    formField("Observação (especifique os itens ou motivo)", obsInp),
     btnRegistrar
   );
   container.append(formCard);
@@ -960,6 +1606,7 @@ function renderFuncVales(container) {
     histCard.append(el("p", { class: "page-subtitle", text: "Nenhum vale registrado." }));
   } else {
     for (const v of meusVales) {
+      const abatido = v.status === "ABATIDO";
       histCard.append(
         el("div", { class: "item-row" }, [
           el("div", { class: "item-top" }, [
@@ -967,7 +1614,10 @@ function renderFuncVales(container) {
               el("strong", { text: formatMoney(v.valor) }),
               el("div", { class: "page-subtitle", text: `${formatDateBR(v.data_pagamento)} • ${v.forma_pagamento || "Dinheiro"}${v.observacao ? ` • ${v.observacao}` : ""}` })
             ]),
-            el("span", { class: "badge badge-warning", text: "Abater no mês" })
+            el("span", {
+              class: `badge ${abatido ? "badge-neutral" : "badge-warning"}`,
+              text: abatido ? "Já abatido" : "Abater no mês"
+            })
           ])
         ])
       );
@@ -981,7 +1631,7 @@ function renderFuncConferir(container) {
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "Conferir Estoque" }),
-        el("p", { class: "page-subtitle", text: "Organizado por subgrupo • Itens desatualizados aparecem no topo" })
+        el("p", { class: "page-subtitle", text: "Organizado por categoria • Itens desatualizados aparecem no topo" })
       ])
     ])
   );
@@ -999,7 +1649,7 @@ function renderFuncConferir(container) {
     const low = isLowStock(p);
 
     const row = el("div", {
-      class: `item-row ${low ? "alert-low" : ""} ${stale ? "alert-stale" : ""}`
+      class: `item-row ${low ? "alert-low" : ""}`
     });
 
     const badges = [
@@ -1007,9 +1657,11 @@ function renderFuncConferir(container) {
       el("span", { class: "badge badge-neutral", text: `Atual: ${p.quantidade_atual ?? 0} ${p.unidade || "un"}` })
     ];
     if (low) badges.push(el("span", { class: "badge badge-danger", text: "Estoque Baixo" }));
-    if (stale) badges.push(el("span", { class: "badge badge-warning", text: "! Desatualizado" }));
+    if (stale) badges.push(el("span", { class: "badge badge-warning", text: "Desatualizado" }));
 
+    const qtyId = nextFieldId("qtd-conf");
     const qtyInput = el("input", {
+      id: qtyId,
       type: "number",
       step: "any",
       min: "0",
@@ -1027,13 +1679,13 @@ function renderFuncConferir(container) {
     row.append(
       el("div", { class: "item-top" }, [
         el("div", {}, [
-          el("strong", { text: p.nome }),
+          el("strong", { text: getProdutoLabelWithEmoji(p) }),
           el("div", { class: "page-subtitle", text: `Última conferência: ${formatDateTime(p.ultima_conferencia_em)}` })
         ]),
         el("div", { style: "display:flex; gap:0.35rem; flex-wrap:wrap; align-items:center;" }, badges)
       ]),
       el("div", { style: "display:flex; gap:0.5rem; align-items:center; justify-content:flex-end;" }, [
-        el("span", { class: "page-subtitle", text: "Nova qtd:" }),
+        el("label", { for: qtyId, class: "page-subtitle", style: "margin:0;", text: "Nova qtd:" }),
         qtyInput,
         saveBtn
       ])
@@ -1048,7 +1700,7 @@ function renderFuncProdutos(container) {
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "Consultar Produtos" }),
-        el("p", { class: "page-subtitle", text: "Itens com (!) estão com conferência desatualizada" })
+        el("p", { class: "page-subtitle", text: "Consulte os saldos atuais e status de conferência" })
       ])
     ])
   );
@@ -1066,16 +1718,14 @@ function renderFuncProdutos(container) {
     const low = isLowStock(p);
 
     container.append(
-      el("div", { class: `item-row ${low ? "alert-low" : ""} ${stale ? "alert-stale" : ""}` }, [
+      el("div", { class: `item-row ${low ? "alert-low" : ""}` }, [
         el("div", { class: "item-top" }, [
-          el("div", { style: "display:flex; align-items:center; gap:0.45rem;" }, [
-            stale ? el("span", { class: "excl-mark", title: "Conferência desatualizada", text: "!" }) : null,
-            el("strong", { text: p.nome })
-          ]),
+          el("strong", { text: getProdutoLabelWithEmoji(p) }),
           el("div", { style: "display:flex; gap:0.35rem; flex-wrap:wrap;" }, [
             el("span", { class: "badge badge-info", text: getSubgrupo(p) }),
             el("span", { class: "badge badge-neutral", text: `Saldo: ${p.quantidade_atual ?? 0} ${p.unidade || "un"}` }),
-            low ? el("span", { class: "badge badge-danger", text: "Estoque Baixo" }) : null
+            low ? el("span", { class: "badge badge-danger", text: "Estoque Baixo" }) : null,
+            stale ? el("span", { class: "badge badge-warning", text: "Desatualizado" }) : null
           ])
         ])
       ])
@@ -1084,7 +1734,7 @@ function renderFuncProdutos(container) {
 }
 
 async function marcarMensagemLida(msgId) {
-  await supabase.from("mensagens_equipe").update({ lida: true, lida_em: new Date().toISOString() }).eq("id", msgId);
+  await safeDbUpdate("mensagens_equipe", { lida: true, lida_em: new Date().toISOString() }, "id", msgId);
   await loadAllData();
   renderNav();
   renderMain();
@@ -1163,43 +1813,6 @@ function renderFuncMensagens(container) {
   container.append(msgCard);
 }
 
-function renderFuncHistorico(container) {
-  const prodMap = Object.fromEntries(state.produtos.map((p) => [p.id, p]));
-  const mine = state.conferencias.filter((c) => c.usuario_id === state.profile.id).slice(0, 50);
-
-  container.append(el("h2", { class: "page-title", style: "margin-bottom:0.85rem;", text: "Meu Histórico de Conferências" }));
-
-  if (!mine.length) {
-    container.append(el("div", { class: "card", text: "Você ainda não registrou conferências." }));
-    return;
-  }
-
-  const card = el("div", { class: "card table-wrap" });
-  const rows = mine.map((c) =>
-    el("tr", {}, [
-      el("td", { text: formatDateTime(c.criado_em) }),
-      el("td", { text: prodMap[c.produto_id]?.nome || "Item" }),
-      el("td", { text: `${c.quantidade_anterior ?? 0}` }),
-      el("td", { html: `<strong>${c.quantidade_informada ?? 0}</strong>` })
-    ])
-  );
-
-  card.append(
-    el("table", {}, [
-      el("thead", {}, [
-        el("tr", {}, [
-          el("th", { text: "Data/Hora" }),
-          el("th", { text: "Produto" }),
-          el("th", { text: "Anterior" }),
-          el("th", { text: "Informada" })
-        ])
-      ]),
-      el("tbody", {}, rows)
-    ])
-  );
-  container.append(card);
-}
-
 // ==================== RECEBIMENTO DE ENTREGAS ====================
 async function abrirModalRecebimento(pedido) {
   const forn = state.fornecedores.find((f) => f.id === pedido.fornecedor_id);
@@ -1233,9 +1846,9 @@ async function abrirModalRecebimento(pedido) {
     });
 
     body.append(
-      el("div", { class: "form-group" }, [el("label", { text: "Valor Total Cobrado (R$)" }), cobradoInput]),
-      el("div", { class: "form-group" }, [el("label", { text: "Valor Pago Agora (R$)" }), pagoInput]),
-      el("div", { class: "form-group" }, [el("label", { text: "Observação da Entrega" }), obsInput]),
+      formField("Valor Total Cobrado (R$)", cobradoInput),
+      formField("Valor Pago Agora (R$)", pagoInput),
+      formField("Observação da Entrega", obsInput),
       btnConfirm
     );
   });
@@ -1352,6 +1965,23 @@ function renderCompradorHub(container) {
         el("span", { class: "hub-tile-title", text: "Compras Feitas" }),
         el("span", { class: "hub-tile-desc", text: "Ver compras já registradas" })
       ]
+    ),
+    el(
+      "button",
+      {
+        type: "button",
+        class: "hub-tile",
+        onClick: () => {
+          state.activeTab = "minha_conta";
+          renderNav();
+          renderMain();
+        }
+      },
+      [
+        el("span", { class: "hub-tile-icon", text: "👤" }),
+        el("span", { class: "hub-tile-title", text: "Minha Conta" }),
+        el("span", { class: "hub-tile-desc", text: "Alterar nome, senha ou tema" })
+      ]
     )
   ]);
 
@@ -1381,12 +2011,7 @@ async function adicionarNovoLocalCompra(nome) {
     showToast("Digite o nome do mercado.", "error");
     return null;
   }
-  const { data, error } = await supabase
-    .from("locais_compra")
-    .insert({ nome: clean, frequencia_uso: 1 })
-    .select()
-    .maybeSingle();
-
+  const { data, error } = await safeDbInsert("locais_compra", { nome: clean, frequencia_uso: 1 }, { returnRow: true });
   if (error) {
     showToast(`Erro ao adicionar mercado: ${error.message}`, "error");
     return null;
@@ -1406,7 +2031,7 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
         }),
         el("p", {
           class: "page-subtitle",
-          text: "Marque os itens que você pegou e informe o mercado e o pagamento lá embaixo"
+          text: "Marque os itens conforme colocar no carrinho. Itens marcados vão para baixo na ordem em que foram pegos."
         })
       ]),
       showAdminSubtabs
@@ -1434,50 +2059,84 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
     ])
   );
 
-  // Sem filtro de desatualizado — apenas pesquisa e subgrupo, sempre em ordem alfabética
   buildFilterBar(container, { showSort: false });
 
-  const items = getFilteredProdutos({ onlyLow, forceAlpha: true });
+  const baseItems = getFilteredProdutos({ onlyLow, forceAlpha: true });
 
-  if (!items.length) {
+  // Separa:
+  // 1) Itens ainda NÃO colocados no carrinho (em cima, em ordem alfabética)
+  // 2) Itens JÁ colocados no carrinho (em baixo, na ordem de colocação no carrinho)
+  const naoNoCarrinho = baseItems
+    .filter((p) => !state.compraCart[p.id])
+    .sort((a, b) => (a.nome || "").localeCompare(b.nome || "", "pt-BR"));
+
+  const noCarrinho = baseItems
+    .filter((p) => Boolean(state.compraCart[p.id]))
+    .sort((a, b) => Number(state.compraCart[a.id]) - Number(state.compraCart[b.id]));
+
+  const buildItemCard = (p, inCart) => {
+    const chkId = nextFieldId("cart-item");
+    const row = el("label", {
+      for: chkId,
+      class: `item-row ${isLowStock(p) && !inCart ? "alert-low" : ""}`,
+      style: `cursor:pointer; user-select:none; padding: 0.9rem 1rem; ${inCart ? "opacity: 0.85; border-left: 4px solid var(--success);" : ""}`
+    });
+
+    const chk = el("input", {
+      id: chkId,
+      type: "checkbox",
+      checked: inCart,
+      style: "width:24px; height:24px; flex-shrink:0; accent-color: var(--success);",
+      onChange: (e) => {
+        if (e.target.checked) {
+          state.compraCart[p.id] = Date.now() + Math.random();
+        } else {
+          delete state.compraCart[p.id];
+        }
+        renderMain();
+      }
+    });
+
+    row.append(
+      el("div", { class: "item-top" }, [
+        el("div", { style: "display:flex; align-items:center; gap:0.75rem;" }, [
+          chk,
+          el("div", {}, [
+            el("div", {
+              style: `font-size:1.1rem; font-weight:800; ${inCart ? "text-decoration: line-through;" : ""}`,
+              text: getProdutoLabelWithEmoji(p)
+            }),
+            el("div", { style: "display:flex; gap:0.35rem; align-items:center; margin-top:0.2rem; flex-wrap:wrap;" }, [
+              el("span", { class: "badge badge-info", text: getSubgrupo(p) }),
+              inCart ? el("span", { class: "badge badge-success", text: "✓ No carrinho" }) : null
+            ])
+          ])
+        ]),
+        el("div", {
+          style: "background: var(--primary-soft); color: var(--primary); border: 2px solid var(--primary); border-radius: 10px; padding: 0.35rem 0.75rem; font-weight: 900; font-size: 1.05rem; white-space: nowrap;",
+          text: `Tem: ${p.quantidade_atual ?? 0} ${p.unidade || "un"}`
+        })
+      ])
+    );
+
+    return row;
+  };
+
+  if (!baseItems.length) {
     container.append(el("div", { class: "card", style: "font-size:1.05rem;", text: "Nenhum produto nesta lista." }));
   } else {
-    for (const p of items) {
-      if (state.compraCart[p.id] === undefined) {
-        state.compraCart[p.id] = onlyLow;
+    if (naoNoCarrinho.length) {
+      container.append(el("div", { class: "cart-divider", text: `Para Pegar (${naoNoCarrinho.length})` }));
+      for (const p of naoNoCarrinho) {
+        container.append(buildItemCard(p, false));
       }
+    }
 
-      const row = el("label", {
-        class: `item-row ${isLowStock(p) ? "alert-low" : ""}`,
-        style: "cursor:pointer; user-select:none; padding: 0.9rem 1rem;"
-      });
-
-      const chk = el("input", {
-        type: "checkbox",
-        checked: Boolean(state.compraCart[p.id]),
-        style: "width:24px; height:24px; flex-shrink:0; accent-color: var(--primary);",
-        onChange: (e) => {
-          state.compraCart[p.id] = e.target.checked;
-        }
-      });
-
-      row.append(
-        el("div", { class: "item-top" }, [
-          el("div", { style: "display:flex; align-items:center; gap:0.75rem;" }, [
-            chk,
-            el("div", {}, [
-              el("div", { style: "font-size:1.1rem; font-weight:800;", text: p.nome }),
-              el("span", { class: "badge badge-info", style: "margin-top:0.2rem;", text: getSubgrupo(p) })
-            ])
-          ]),
-          el("div", {
-            style: "background: var(--primary-soft); color: var(--primary); border: 2px solid var(--primary); border-radius: 10px; padding: 0.35rem 0.75rem; font-weight: 900; font-size: 1.05rem; white-space: nowrap;",
-            text: `Tem: ${p.quantidade_atual ?? 0} ${p.unidade || "un"}`
-          })
-        ])
-      );
-
-      container.append(row);
+    if (noCarrinho.length) {
+      container.append(el("div", { class: "cart-divider", text: `No Carrinho (${noCarrinho.length} — ordem de colocação)` }));
+      for (const p of noCarrinho) {
+        container.append(buildItemCard(p, true));
+      }
     }
   }
 
@@ -1489,6 +2148,7 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
   const localFilterRow = el("div", { class: "filter-bar" }, [
     el("input", {
       type: "search",
+      "aria-label": "Pesquisar mercado",
       placeholder: "🔍 Pesquisar mercado...",
       value: state.filters.localSearch,
       onInput: (e) => {
@@ -1497,6 +2157,7 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
       }
     }),
     el("select", {
+      "aria-label": "Ordenar mercados",
       onChange: (e) => {
         state.filters.localSort = e.target.value;
         renderMain();
@@ -1519,7 +2180,7 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
     )
   ]);
 
-  const newLocalInput = el("input", { type: "text", placeholder: "Outro mercado (digite o nome)..." });
+  const newLocalInput = el("input", { type: "text", "aria-label": "Nome do novo mercado", placeholder: "Outro mercado (digite o nome)..." });
   const btnAddLocal = el("button", {
     type: "button",
     class: "btn btn-outline btn-sm",
@@ -1557,12 +2218,14 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
     type: "button",
     class: "btn btn-success btn-block btn-lg",
     style: "font-size:1.1rem;",
-    text: "✓ Confirmar Compra",
+    text: "✓ Finalizar Compra e Limpar Carrinho",
     onClick: async () => {
-      const selectedItems = state.produtos.filter((p) => p.ativo !== false && Boolean(state.compraCart[p.id]));
+      const selectedItems = state.produtos
+        .filter((p) => p.ativo !== false && Boolean(state.compraCart[p.id]))
+        .sort((a, b) => Number(state.compraCart[a.id]) - Number(state.compraCart[b.id]));
 
       if (!selectedItems.length) {
-        showToast("Marque pelo menos um item que você comprou.", "error");
+        showToast("Marque pelo menos um item no carrinho antes de finalizar.", "error");
         return;
       }
 
@@ -1580,9 +2243,9 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
       });
       if (!ok) return;
 
-      const { data: compraCriada, error: cErr } = await supabase
-        .from("compras")
-        .insert({
+      const { data: compraCriada, error: cErr } = await safeDbInsert(
+        "compras",
+        {
           comprador_id: state.profile.id,
           valor_total: valorTotal,
           forma_pagamento: metodoEscolhido,
@@ -1591,9 +2254,9 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
           local_compra_id: localId || null,
           local_compra_nome: localNome,
           criado_em: new Date().toISOString()
-        })
-        .select()
-        .maybeSingle();
+        },
+        { returnRow: true }
+      );
 
       if (cErr) {
         showToast(`Erro ao salvar compra: ${cErr.message}`, "error");
@@ -1602,7 +2265,7 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
 
       if (compraCriada?.id) {
         for (const prod of selectedItems) {
-          await supabase.from("itens_compra").insert({
+          await safeDbInsert("itens_compra", {
             compra_id: compraCriada.id,
             produto_id: prod.id,
             quantidade_comprada: 1,
@@ -1618,7 +2281,7 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
         );
 
         if (fpMatch?.id && valorTotal > 0) {
-          await supabase.from("pagamentos").insert({
+          await safeDbInsert("pagamentos", {
             compra_id: compraCriada.id,
             forma_pagamento_id: fpMatch.id,
             valor: valorTotal,
@@ -1629,12 +2292,15 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
 
       if (localId) {
         const localObj = state.locaisCompra.find((l) => l.id === localId);
-        await supabase
-          .from("locais_compra")
-          .update({ frequencia_uso: Number(localObj?.frequencia_uso || 0) + 1 })
-          .eq("id", localId);
+        await safeDbUpdate(
+          "locais_compra",
+          { frequencia_uso: Number(localObj?.frequencia_uso || 0) + 1 },
+          "id",
+          localId
+        );
       }
 
+      // Somente agora ao finalizar a compra o carrinho é limpo e os itens saem
       state.compraCart = {};
       showToast("Compra registrada com sucesso!", "success");
       await loadAllData();
@@ -1645,12 +2311,12 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
 
   finCard.append(
     localFilterRow,
-    el("div", { class: "form-group" }, [el("label", { text: "Qual mercado?" }), localSelect]),
+    formField("Qual mercado?", localSelect),
     el("div", { class: "form-group", style: "display:flex; gap:0.5rem; align-items:center;" }, [newLocalInput, btnAddLocal]),
     el("div", { class: "grid-3" }, [
-      el("div", { class: "form-group" }, [el("label", { text: "Valor Total Pago (R$)" }), totalInput]),
-      el("div", { class: "form-group" }, [el("label", { text: "Como Pagou?" }), pgtoSelect]),
-      el("div", { class: "form-group" }, [el("label", { text: "Parcelamento" }), parcelasSelect])
+      formField("Valor Total Pago (R$)", totalInput, { required: true }),
+      formField("Como Pagou?", pgtoSelect),
+      formField("Parcelamento", parcelasSelect)
     ]),
     btnFinalizar
   );
@@ -1713,22 +2379,43 @@ function renderCompradorHistorico(container) {
   }
 }
 
-// ==================== PERFIL ADMINISTRADOR ====================
+// ==================== PERFIL ADMINISTRADOR — INÍCIO CRÍTICO ====================
 function renderAdminHub(container) {
   const ativos = state.produtos.filter((p) => p.ativo !== false);
   const baixos = ativos.filter(isLowStock);
   const desatualizados = ativos.filter(isStale);
   const pendingDeliveries = getPendingDeliveries();
   const overdueDeliveries = pendingDeliveries.filter(isOverOneDay);
-  const dividaFornecedores = state.fornecedores
-    .filter((f) => f.ativo !== false)
-    .reduce((acc, f) => acc + Number(f.saldo_devedor || 0), 0);
+
+  const fornecedoresComSaldo = state.fornecedores.filter((f) => f.ativo !== false && Number(f.saldo_devedor || 0) > 0);
+  const dividaFornecedores = fornecedoresComSaldo.reduce((acc, f) => acc + Number(f.saldo_devedor || 0), 0);
+
+  // Fornecedores perto do prazo (<= 3 dias ou vencidos)
+  const fornecedoresPertoPrazo = state.fornecedores.filter((f) => {
+    if (f.ativo === false || !f.proxima_data_pagamento) return false;
+    const dias = daysUntilDate(f.proxima_data_pagamento);
+    return dias !== null && dias <= 3;
+  });
+
+  // Funcionários perto do prazo de pagamento (<= 3 dias)
+  const funcionariosPertoPrazo = state.usuarios.filter((u) => {
+    if (u.ativo === false || u.perfil === "admin" || !u.proxima_data_pagamento) return false;
+    const dias = daysUntilDate(u.proxima_data_pagamento);
+    return dias !== null && dias <= 3;
+  });
+
+  // Dívidas do admin vencidas ou perto do vencimento (<= 3 dias)
+  const dividasCriticas = state.dividasAdmin.filter((d) => {
+    if (d.status === "PAGO") return false;
+    const dias = daysUntilDate(d.data_vencimento);
+    return dias !== null && dias <= 3;
+  });
 
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "Painel do Administrador" }),
-        el("p", { class: "page-subtitle", text: "Visão geral da Pastelaria do Tiozinho" })
+        el("h2", { class: "page-title", text: "Painel Crítico do Administrador" }),
+        el("p", { class: "page-subtitle", text: "Alertas urgentes, prazos de fornecedores, produtos faltando e pendências" })
       ]),
       el("div", { style: "display:flex; gap:0.45rem; flex-wrap:wrap;" }, [
         el("button", {
@@ -1744,27 +2431,130 @@ function renderAdminHub(container) {
         el("button", {
           type: "button",
           class: "btn btn-success btn-sm",
-          text: "💰 Fechamento de Caixa",
+          text: "💰 Financeiro & Dívidas",
           onClick: () => {
             state.activeTab = "financeiro";
-            state.financeSubTab = "caixa";
+            renderNav();
+            renderMain();
+          }
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn-outline btn-sm",
+          text: "👤 Minha Conta",
+          onClick: () => {
+            state.activeTab = "minha_conta";
             renderNav();
             renderMain();
           }
         })
       ])
+    ]),
+    el("div", { class: "stats-grid" }, [
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Produtos Faltando" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: String(baixos.length) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Fornecedores ≤ 3 dias" }), el("div", { class: "stat-value", style: "color:var(--warning);", text: String(fornecedoresPertoPrazo.length) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Dívidas ≤ 3 dias" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: String(dividasCriticas.length) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total a Pagar Fornecedores" }), el("div", { class: "stat-value", text: formatMoney(dividaFornecedores) })])
     ])
   );
 
+  // 1. Fornecedores perto do prazo (faltando 3 dias ou menos)
+  const fornPrazoCard = el("div", { class: "card", style: fornecedoresPertoPrazo.length ? "border-left: 5px solid var(--danger);" : "" }, [
+    el("h3", { class: "card-title", text: "🏭 Fornecedores Perto do Prazo (3 dias ou menos)" })
+  ]);
+  if (!fornecedoresPertoPrazo.length) {
+    fornPrazoCard.append(el("p", { class: "page-subtitle", text: "Nenhum fornecedor com vencimento nos próximos 3 dias." }));
+  } else {
+    for (const f of fornecedoresPertoPrazo) {
+      const dias = daysUntilDate(f.proxima_data_pagamento);
+      const prazoTxt = dias < 0 ? `Atrasado há ${Math.abs(dias)} dia(s)` : dias === 0 ? "Vence HOJE" : `Faltam ${dias} dia(s)`;
+      fornPrazoCard.append(
+        el("div", { class: "item-row alert-low" }, [
+          el("div", { class: "item-top" }, [
+            el("div", {}, [
+              el("strong", { text: `${f.nome} — ${prazoTxt}` }),
+              el("div", { class: "page-subtitle", text: `Data: ${formatDateBR(f.proxima_data_pagamento)} • ${formatRecorrenciaLabel(f)}` })
+            ]),
+            el("div", { style: "display:flex; gap:0.4rem; align-items:center;" }, [
+              el("span", { class: "badge badge-danger", text: `Deve: ${formatMoney(f.saldo_devedor || 0)}` }),
+              el("button", {
+                type: "button",
+                class: "btn btn-success btn-sm",
+                text: "Pagar",
+                onClick: () => abrirModalPagamentoFornecedor(f)
+              })
+            ])
+          ])
+        ])
+      );
+    }
+  }
+  container.append(fornPrazoCard);
+
+  // 2. Produtos faltando / abaixo do mínimo
+  const lowCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "🚨 Produtos Faltando (Abaixo do Limite Mínimo)" })
+  ]);
+  if (!baixos.length) {
+    lowCard.append(el("p", { class: "page-subtitle", text: "Todos os produtos estão acima ou no limite mínimo." }));
+  } else {
+    for (const p of baixos) {
+      lowCard.append(
+        el("div", { class: "item-row alert-low" }, [
+          el("div", { class: "item-top" }, [
+            el("strong", { text: getProdutoLabelWithEmoji(p) }),
+            el("span", { class: "badge badge-danger", text: `Atual: ${p.quantidade_atual} / Mín: ${p.limite_minimo} (${p.unidade || "un"})` })
+          ])
+        ])
+      );
+    }
+  }
+  container.append(lowCard);
+
+  // 3. Outras informações críticas (Dívidas vencendo, entregas atrasadas, salários perto do prazo, estoque desatualizado)
+  const critCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "⚠️ Outros Alertas Críticos" })
+  ]);
+
+  let hasCrit = false;
+
+  for (const d of dividasCriticas) {
+    hasCrit = true;
+    const dias = daysUntilDate(d.data_vencimento);
+    const restante = Math.max(Number(d.valor_total || 0) - Number(d.valor_pago || 0), 0);
+    critCard.append(
+      el("div", { class: "item-row alert-low" }, [
+        el("div", { class: "item-top" }, [
+          el("strong", { text: `📌 Dívida: ${d.titulo} (${dias < 0 ? "Vencida" : dias === 0 ? "Vence hoje" : `Faltam ${dias}d`})` }),
+          el("span", { class: "badge badge-danger", text: `Resta: ${formatMoney(restante)}` })
+        ])
+      ])
+    );
+  }
+
+  for (const u of funcionariosPertoPrazo) {
+    hasCrit = true;
+    const dias = daysUntilDate(u.proxima_data_pagamento);
+    critCard.append(
+      el("div", { class: "item-row" }, [
+        el("div", { class: "item-top" }, [
+          el("strong", { text: `👷 Pagamento de ${getUserDisplayName(u)} (${dias <= 0 ? "Hoje / Atrasado" : `Faltam ${dias}d`})` }),
+          el("span", { class: "badge badge-warning", text: formatDateBR(u.proxima_data_pagamento) })
+        ])
+      ])
+    );
+  }
+
   if (overdueDeliveries.length > 0) {
-    container.append(
-      el("div", { class: "card", style: "border-left: 5px solid var(--danger); background: var(--danger-soft);" }, [
-        el("strong", { text: `⏰ ${overdueDeliveries.length} pedido(s) a fornecedor há mais de 1 dia sem confirmação de recebimento!` }),
-        el("div", { style: "margin-top:0.5rem;" }, [
+    hasCrit = true;
+    critCard.append(
+      el("div", { class: "item-row alert-low" }, [
+        el("div", { class: "item-top" }, [
+          el("strong", { text: `🚚 ${overdueDeliveries.length} entrega(s) de fornecedor há mais de 1 dia sem confirmação` }),
           el("button", {
             type: "button",
             class: "btn btn-danger btn-sm",
-            text: "Ver Pedidos Atrasados",
+            text: "Ver Entregas",
             onClick: () => {
               state.activeTab = "fornecedores";
               renderNav();
@@ -1776,33 +2566,26 @@ function renderAdminHub(container) {
     );
   }
 
-  container.append(
-    el("div", { class: "stats-grid" }, [
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Produtos Ativos" }), el("div", { class: "stat-value", text: String(ativos.length) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Abaixo do Mínimo" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: String(baixos.length) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Desatualizados (!)" }), el("div", { class: "stat-value", style: "color:var(--warning);", text: String(desatualizados.length) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "A Pagar Fornecedores" }), el("div", { class: "stat-value", text: formatMoney(dividaFornecedores) })])
-    ])
-  );
-
-  const lowCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "🚨 Itens Abaixo do Limite Mínimo (Na Lista de Mercado)" })]);
-  if (!baixos.length) {
-    lowCard.append(el("p", { class: "page-subtitle", text: "Todos os itens estão acima ou no limite mínimo." }));
-  } else {
-    for (const p of baixos) {
-      lowCard.append(
-        el("div", { class: "item-row alert-low" }, [
-          el("div", { class: "item-top" }, [
-            el("strong", { text: p.nome }),
-            el("span", { class: "badge badge-danger", text: `Atual: ${p.quantidade_atual} / Mín: ${p.limite_minimo} (${p.unidade || "un"})` })
-          ])
+  if (desatualizados.length > 0) {
+    hasCrit = true;
+    critCard.append(
+      el("div", { class: "item-row" }, [
+        el("div", { class: "item-top" }, [
+          el("strong", { text: `📋 ${desatualizados.length} produto(s) com conferência desatualizada (> ${state.staleDays} dias)` }),
+          el("span", { class: "badge badge-warning", text: "Conferir estoque" })
         ])
-      );
-    }
+      ])
+    );
   }
-  container.append(lowCard);
+
+  if (!hasCrit) {
+    critCard.append(el("p", { class: "page-subtitle", text: "Nenhum outro alerta crítico no momento." }));
+  }
+
+  container.append(critCard);
 }
 
+// ==================== FORNECEDORES (VALOR FIXO vs VARIÁVEL + SALDO DEVEDOR + PRAZO) ====================
 function formatWhatsAppOrderMessage(fornecedor, itens) {
   const lines = [
     `*PASTELARIA DO TIOZINHO*`,
@@ -1810,7 +2593,10 @@ function formatWhatsAppOrderMessage(fornecedor, itens) {
     ""
   ];
   for (const it of itens) {
-    lines.push(`• *${it.nome}*: *${it.qty} ${it.unidade || "un"}*`);
+    const precoInfo = it.tipoPrecificacao === "FIXO" && it.valorUnit > 0
+      ? ` — ${formatMoney(it.valorUnit)}/${it.unidade} (Total: *${formatMoney(it.qty * it.valorUnit)}*)`
+      : " — _(valor conforme peso/entrega)_";
+    lines.push(`• *${it.nome}*: *${it.qty} ${it.unidade || "un"}*${precoInfo}`);
   }
   lines.push("");
   lines.push(fornecedor.mensagem_padrao ? `_${fornecedor.mensagem_padrao}_` : "*Por favor, confirme disponibilidade, valor e previsão de entrega.*");
@@ -1841,17 +2627,28 @@ function abrirModalPagamentoFornecedor(fornecedor) {
           return;
         }
         const novoSaldo = Math.max(Number(fornecedor.saldo_devedor || 0) - pago, 0);
-        const { error: upErr } = await supabase
-          .from("fornecedores")
-          .update({ saldo_devedor: novoSaldo })
-          .eq("id", fornecedor.id);
+        const proxData = computeNextPaymentDate({
+          recorrencia: fornecedor.recorrencia_pagamento,
+          diaMes: fornecedor.dia_pagamento,
+          diaSemana: fornecedor.dia_semana_pagamento
+        });
+
+        const { error: upErr } = await safeDbUpdate(
+          "fornecedores",
+          {
+            saldo_devedor: novoSaldo,
+            ...(proxData ? { proxima_data_pagamento: proxData } : {})
+          },
+          "id",
+          fornecedor.id
+        );
 
         if (upErr) {
           showToast(`Erro ao atualizar saldo: ${upErr.message}`, "error");
           return;
         }
 
-        const { error: pgErr } = await supabase.from("pagamentos_fornecedores").insert({
+        const { error: pgErr } = await safeDbInsert("pagamentos_fornecedores", {
           fornecedor_id: fornecedor.id,
           valor: pago,
           forma_pagamento: metodoSelect.value,
@@ -1871,28 +2668,226 @@ function abrirModalPagamentoFornecedor(fornecedor) {
     });
 
     body.append(
-      el("div", { class: "form-group" }, [el("label", { text: "Valor Pago (R$)" }), valInput]),
-      el("div", { class: "form-group" }, [el("label", { text: "Forma de Pagamento" }), metodoSelect]),
-      el("div", { class: "form-group" }, [el("label", { text: "Observação" }), obsInput]),
+      formField("Valor Pago (R$)", valInput, { required: true }),
+      formField("Forma de Pagamento", metodoSelect),
+      formField("Observação", obsInput),
       btnConfirm
     );
   });
+}
+
+function abrirModalLancamentoDividaFornecedor(fornecedor) {
+  const prodsForn = state.produtos.filter((p) => p.ativo !== false && p.fornecedor_id === fornecedor.id);
+
+  openModal(`Registrar Compra / Dívida — ${fornecedor.nome}`, (body) => {
+    const modoSel = el("select", {}, [
+      el("option", { value: "PRODUTO_FIXO", text: "Por Produto (Preço Fixo × Quantidade — ex: Caldo de Cana)" }),
+      el("option", { value: "PESO_VARIAVEL", text: "Valor Variável / Por Peso (ex: Queijo pesado na hora)" })
+    ]);
+
+    const prodSel = el("select", {}, [
+      el("option", { value: "", text: prodsForn.length ? "Selecione o produto..." : "Nenhum produto vinculado a este fornecedor" }),
+      ...prodsForn.map((p) =>
+        el("option", {
+          value: p.id,
+          "data-preco": p.preco_padrao || 0,
+          "data-un": p.unidade || "un",
+          text: `${getProdutoLabelWithEmoji(p)} (${formatMoney(p.preco_padrao || 0)}/${p.unidade || "un"})`
+        })
+      )
+    ]);
+
+    const qtyInp = el("input", { type: "number", step: "any", min: "0.01", value: "1" });
+    const unitPriceInp = createMoneyInput({ value: 0, placeholder: "0,00" });
+    const totalCalcInp = createMoneyInput({ value: 0, placeholder: "0,00" });
+    const pagoAgoraInp = createMoneyInput({ value: 0, placeholder: "0,00 (0 se vai ficar devendo tudo)" });
+    const metodoSel = el("select", {}, [
+      el("option", { value: "PIX", text: "PIX" }),
+      el("option", { value: "Dinheiro", text: "Dinheiro" }),
+      el("option", { value: "Cartão", text: "Cartão" })
+    ]);
+    const obsInp = el("input", { type: "text", placeholder: "Ex: 5L caldo de cana / 3,4kg queijo mussarela" });
+
+    const recalc = () => {
+      if (modoSel.value === "PRODUTO_FIXO") {
+        const q = Number(qtyInp.value || 0);
+        const u = parseMoneyInput(unitPriceInp.value);
+        const tot = q * u;
+        totalCalcInp.value = tot > 0 ? formatMoneyInputStr(String(Math.round(tot * 100))) : "";
+      }
+    };
+
+    prodSel.addEventListener("change", () => {
+      const opt = prodSel.selectedOptions?.[0];
+      const pVal = Number(opt?.getAttribute("data-preco") || 0);
+      unitPriceInp.value = pVal > 0 ? formatMoneyInputStr(String(Math.round(pVal * 100))) : "";
+      recalc();
+    });
+    qtyInp.addEventListener("input", recalc);
+    unitPriceInp.addEventListener("input", recalc);
+
+    const boxFixo = el("div", {}, [
+      formField("Produto do Fornecedor", prodSel),
+      el("div", { class: "grid-2" }, [
+        formField("Quantidade (litros, un, etc.)", qtyInp),
+        formField("Preço Unitário (R$)", unitPriceInp)
+      ])
+    ]);
+
+    modoSel.addEventListener("change", () => {
+      boxFixo.classList.toggle("hidden", modoSel.value !== "PRODUTO_FIXO");
+    });
+
+    const btnSalvar = el("button", {
+      type: "button",
+      class: "btn btn-primary btn-block",
+      text: "✓ Registrar Dívida / Pagamento",
+      onClick: async () => {
+        const total = parseMoneyInput(totalCalcInp.value);
+        const pagoAgora = parseMoneyInput(pagoAgoraInp.value);
+        if (total <= 0) {
+          showToast("Informe um valor total maior que zero.", "error");
+          return;
+        }
+        const aAdicionarNaDivida = Math.max(total - pagoAgora, 0);
+        const novoSaldo = Number(fornecedor.saldo_devedor || 0) + aAdicionarNaDivida;
+
+        await safeDbUpdate("fornecedores", { saldo_devedor: novoSaldo }, "id", fornecedor.id);
+
+        if (pagoAgora > 0) {
+          await safeDbInsert("pagamentos_fornecedores", {
+            fornecedor_id: fornecedor.id,
+            valor: pagoAgora,
+            forma_pagamento: metodoSel.value,
+            observacao: obsInp.value.trim() || "Pago na retirada/entrega"
+          });
+        }
+
+        // Se selecionou produto fixo, atualiza também o estoque automaticamente
+        if (modoSel.value === "PRODUTO_FIXO" && prodSel.value) {
+          const prodObj = prodsForn.find((p) => p.id === prodSel.value);
+          const qAdd = Number(qtyInp.value || 0);
+          if (prodObj && qAdd > 0) {
+            await safeDbUpdate(
+              "produtos",
+              { quantidade_atual: Number(prodObj.quantidade_atual || 0) + qAdd },
+              "id",
+              prodObj.id
+            );
+          }
+        }
+
+        closeModal();
+        showToast(
+          aAdicionarNaDivida > 0
+            ? `Registrado! Adicionado ${formatMoney(aAdicionarNaDivida)} à dívida de ${fornecedor.nome}.`
+            : `Registrado e quitado na hora (${formatMoney(pagoAgora)})!`,
+          "success"
+        );
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    body.append(
+      formField("Tipo de Lançamento", modoSel),
+      boxFixo,
+      el("div", { class: "grid-2" }, [
+        formField("Valor Total da Compra (R$)", totalCalcInp, { required: true }),
+        formField("Quanto pagou na hora? (R$)", pagoAgoraInp, { helpText: "Deixe 0,00 se ficou tudo para pagar depois" })
+      ]),
+      formField("Forma de pagamento (se pagou algo agora)", metodoSel),
+      formField("Observação", obsInp),
+      btnSalvar
+    );
+  });
+}
+
+function buildRecorrenciaFields(prefix, initial = {}) {
+  const recSel = el("select", {}, [
+    el("option", { value: "SOB_DEMANDA", text: "Sob demanda / Sem data fixa", selected: (initial.recorrencia_pagamento || "SOB_DEMANDA") === "SOB_DEMANDA" }),
+    el("option", { value: "MENSAL_DIA", text: "Todo dia X do mês (ex: todo dia 6)", selected: initial.recorrencia_pagamento === "MENSAL_DIA" }),
+    el("option", { value: "QUINZENAL", text: "A cada 2 semanas (Quinzenal)", selected: initial.recorrencia_pagamento === "QUINZENAL" }),
+    el("option", { value: "SEMANAL", text: "Toda semana (ex: toda segunda-feira)", selected: initial.recorrencia_pagamento === "SEMANAL" }),
+    el("option", { value: "DIARIA", text: "Por diária", selected: initial.recorrencia_pagamento === "DIARIA" })
+  ]);
+
+  const diaMesInp = el("input", {
+    type: "number",
+    min: "1",
+    max: "28",
+    value: String(initial.dia_pagamento || 6)
+  });
+
+  const diaSemSel = el("select", {}, [
+    el("option", { value: "1", text: "Segunda-feira", selected: String(initial.dia_semana_pagamento ?? 1) === "1" }),
+    el("option", { value: "2", text: "Terça-feira", selected: String(initial.dia_semana_pagamento) === "2" }),
+    el("option", { value: "3", text: "Quarta-feira", selected: String(initial.dia_semana_pagamento) === "3" }),
+    el("option", { value: "4", text: "Quinta-feira", selected: String(initial.dia_semana_pagamento) === "4" }),
+    el("option", { value: "5", text: "Sexta-feira", selected: String(initial.dia_semana_pagamento) === "5" }),
+    el("option", { value: "6", text: "Sábado", selected: String(initial.dia_semana_pagamento) === "6" }),
+    el("option", { value: "0", text: "Domingo", selected: String(initial.dia_semana_pagamento) === "0" })
+  ]);
+
+  const proxDataInp = el("input", {
+    type: "date",
+    value: initial.proxima_data_pagamento || ""
+  });
+
+  const wrapDiaMes = formField("Dia do mês (1 a 28)", diaMesInp);
+  const wrapDiaSem = formField("Dia da semana", diaSemSel);
+
+  const syncVisibility = () => {
+    const v = recSel.value;
+    wrapDiaMes.classList.toggle("hidden", v !== "MENSAL_DIA");
+    wrapDiaSem.classList.toggle("hidden", v !== "SEMANAL");
+    const autoNext = computeNextPaymentDate({
+      recorrencia: v,
+      diaMes: diaMesInp.value,
+      diaSemana: diaSemSel.value
+    });
+    if (autoNext) proxDataInp.value = autoNext;
+  };
+
+  recSel.addEventListener("change", syncVisibility);
+  diaMesInp.addEventListener("input", syncVisibility);
+  diaSemSel.addEventListener("change", syncVisibility);
+  syncVisibility();
+
+  const wrapper = el("div", { class: "grid-3" }, [
+    formField("Frequência de Pagamento", recSel),
+    wrapDiaMes,
+    wrapDiaSem,
+    formField("Próxima Data de Pagamento", proxDataInp)
+  ]);
+
+  return {
+    wrapper,
+    getValues: () => ({
+      recorrencia_pagamento: recSel.value,
+      dia_pagamento: recSel.value === "MENSAL_DIA" ? Number(diaMesInp.value || 6) : null,
+      dia_semana_pagamento: recSel.value === "SEMANAL" ? Number(diaSemSel.value || 1) : null,
+      proxima_data_pagamento: proxDataInp.value || null
+    })
+  };
 }
 
 function renderAdminFornecedores(container) {
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "Fornecedores e Pedidos" }),
-        el("p", { class: "page-subtitle", text: "Cadastro de fornecedores, pedidos em negrito no WhatsApp e recebimentos" })
+        el("h2", { class: "page-title", text: "Fornecedores, Dívidas e Pedidos" }),
+        el("p", { class: "page-subtitle", text: "Gerencie valores fixos (ex: caldo de cana), valores por peso (ex: queijo), datas de pagamento e pedidos" })
       ])
     ])
   );
 
+  // Novo Fornecedor
   const addCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Novo Fornecedor" })]);
   const nomeInput = el("input", { type: "text", placeholder: "Nome do fornecedor" });
   const telInput = el("input", { type: "tel", placeholder: "Ex: 73999999999" });
   const msgInput = el("input", { type: "text", placeholder: "Observação padrão (opcional)" });
+  const recFields = buildRecorrenciaFields("forn-new");
 
   const btnSaveForn = el("button", {
     type: "button",
@@ -1904,11 +2899,13 @@ function renderAdminFornecedores(container) {
         return;
       }
       const phone = normalizePhoneBR(telInput.value);
-      const { error } = await supabase.from("fornecedores").insert({
+      const recData = recFields.getValues();
+      const { error } = await safeDbInsert("fornecedores", {
         nome: nomeInput.value.trim(),
         whatsapp: phone || null,
         mensagem_padrao: msgInput.value.trim() || null,
         saldo_devedor: 0,
+        ...recData,
         ativo: true
       });
       if (error) {
@@ -1926,10 +2923,11 @@ function renderAdminFornecedores(container) {
 
   addCard.append(
     el("div", { class: "grid-3" }, [
-      el("div", { class: "form-group" }, [el("label", { text: "Nome" }), nomeInput]),
-      el("div", { class: "form-group" }, [el("label", { text: "Telefone / WhatsApp" }), telInput]),
-      el("div", { class: "form-group" }, [el("label", { text: "Mensagem / Obs. Padrão" }), msgInput])
+      formField("Nome do fornecedor", nomeInput, { required: true }),
+      formField("Telefone / WhatsApp", telInput),
+      formField("Mensagem / Obs. Padrão", msgInput)
     ]),
+    recFields.wrapper,
     btnSaveForn
   );
   container.append(addCard);
@@ -1938,6 +2936,7 @@ function renderAdminFornecedores(container) {
     el("div", { class: "filter-bar" }, [
       el("input", {
         type: "search",
+        "aria-label": "Pesquisar fornecedor",
         placeholder: "🔍 Pesquisar fornecedor por nome ou telefone...",
         value: state.filters.fornecedorSearch,
         onInput: (e) => {
@@ -1954,21 +2953,39 @@ function renderAdminFornecedores(container) {
   );
 
   for (const f of list) {
-    const lowProds = state.produtos.filter(
-      (p) => p.ativo !== false && p.fornecedor_id === f.id && isLowStock(p)
-    );
-    const itemsDraft = lowProds.map((p) => ({
+    const prodsForn = state.produtos.filter((p) => p.ativo !== false && p.fornecedor_id === f.id);
+    const lowProds = prodsForn.filter(isLowStock);
+    const itemsDraft = (lowProds.length ? lowProds : prodsForn).map((p) => ({
       id: p.id,
-      nome: p.nome,
+      nome: getProdutoLabelWithEmoji(p),
       unidade: p.unidade || "un",
-      qty: Math.max(Number(p.limite_minimo || 0) - Number(p.quantidade_atual || 0), 1),
-      checked: true
+      tipoPrecificacao: p.tipo_precificacao || "FIXO",
+      valorUnit: Number(p.preco_padrao || 0),
+      qty: lowProds.length ? Math.max(Number(p.limite_minimo || 0) - Number(p.quantidade_atual || 0), 1) : 1,
+      checked: lowProds.length > 0
     }));
 
     const card = el("div", { class: "card" });
+    const diasProx = daysUntilDate(f.proxima_data_pagamento);
+    const pertoPrazo = diasProx !== null && diasProx <= 3;
+
     const debtBadge = el("span", {
       class: `badge ${Number(f.saldo_devedor || 0) > 0 ? "badge-danger" : "badge-success"}`,
       text: `Deve: ${formatMoney(f.saldo_devedor || 0)}`
+    });
+
+    const btnLancarDivida = el("button", {
+      type: "button",
+      class: "btn btn-primary btn-sm",
+      text: "+ Lançar Compra / Dívida",
+      onClick: () => abrirModalLancamentoDividaFornecedor(f)
+    });
+
+    const btnPagar = el("button", {
+      type: "button",
+      class: "btn btn-success btn-sm",
+      text: "Pagar / Abater",
+      onClick: () => abrirModalPagamentoFornecedor(f)
     });
 
     const btnDelete = el("button", {
@@ -1986,15 +3003,12 @@ function renderAdminFornecedores(container) {
         const { error } = await supabase.from("fornecedores").delete().eq("id", f.id);
         if (error) {
           if (error.code === "23503") {
-            const { error: softErr } = await supabase
-              .from("fornecedores")
-              .update({ ativo: false })
-              .eq("id", f.id);
+            const { error: softErr } = await safeDbUpdate("fornecedores", { ativo: false }, "id", f.id);
             if (softErr) {
               showToast(`Erro ao remover fornecedor: ${softErr.message}`, "error");
               return;
             }
-            showToast(`Fornecedor "${f.nome}" removido (histórico de pedidos mantido).`, "success");
+            showToast(`Fornecedor "${f.nome}" removido (histórico mantido).`, "success");
             await loadAllData();
             renderMain();
             return;
@@ -2013,10 +3027,16 @@ function renderAdminFornecedores(container) {
       el("div", { class: "item-top", style: "margin-bottom:0.65rem;" }, [
         el("div", {}, [
           el("strong", { text: f.nome }),
-          el("div", { class: "page-subtitle", text: `WhatsApp: ${rawFone ? `+${normalizePhoneBR(rawFone)}` : "Não informado"}` })
+          el("div", {
+            class: "page-subtitle",
+            text: `WhatsApp: ${rawFone ? `+${normalizePhoneBR(rawFone)}` : "Não informado"} • ${formatRecorrenciaLabel(f)}${f.proxima_data_pagamento ? ` (Próx: ${formatDateBR(f.proxima_data_pagamento)})` : ""}`
+          })
         ]),
         el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
+          pertoPrazo ? el("span", { class: "badge badge-warning", text: diasProx <= 0 ? "Prazo hoje/atrasado!" : `Vence em ${diasProx}d` }) : null,
           debtBadge,
+          btnLancarDivida,
+          btnPagar,
           btnDelete
         ])
       ])
@@ -2028,6 +3048,7 @@ function renderAdminFornecedores(container) {
           type: "number",
           step: "any",
           min: "0",
+          "aria-label": `Quantidade de ${it.nome}`,
           value: it.qty,
           style: "max-width:90px;",
           onInput: (e) => {
@@ -2036,16 +3057,20 @@ function renderAdminFornecedores(container) {
         });
         const chk = el("input", {
           type: "checkbox",
-          checked: true,
+          checked: it.checked,
           style: "width:auto;",
           onChange: (e) => {
             it.checked = e.target.checked;
           }
         });
+        const infoPreco = it.tipoPrecificacao === "FIXO" && it.valorUnit > 0
+          ? ` (${formatMoney(it.valorUnit)}/${it.unidade})`
+          : " (Valor por peso/variável)";
+
         card.append(
           el("div", { class: "item-row" }, [
             el("div", { style: "display:flex; justify-content:space-between; align-items:center; gap:0.5rem;" }, [
-              el("label", { style: "display:flex; align-items:center; gap:0.45rem; margin:0;" }, [chk, it.nome]),
+              el("label", { style: "display:flex; align-items:center; gap:0.45rem; margin:0;" }, [chk, `${it.nome}${infoPreco}`]),
               el("div", { style: "display:flex; align-items:center; gap:0.35rem;" }, [qInp, el("span", { class: "page-subtitle", text: it.unidade })])
             ])
           ])
@@ -2063,22 +3088,30 @@ function renderAdminFornecedores(container) {
             return;
           }
 
-          const { data: ped } = await supabase
-            .from("pedidos_fornecedor")
-            .insert({
+          const valorEstimadoFixo = chosen.reduce(
+            (acc, x) => acc + (x.tipoPrecificacao === "FIXO" ? x.qty * x.valorUnit : 0),
+            0
+          );
+
+          const { data: ped } = await safeDbInsert(
+            "pedidos_fornecedor",
+            {
               fornecedor_id: f.id,
               status: "SOLICITADO",
+              valor_total: valorEstimadoFixo,
               data_solicitacao: new Date().toISOString()
-            })
-            .select()
-            .maybeSingle();
+            },
+            { returnRow: true }
+          );
 
           if (ped?.id) {
             for (const x of chosen) {
-              await supabase.from("itens_pedido_fornecedor").insert({
+              await safeDbInsert("itens_pedido_fornecedor", {
                 pedido_id: ped.id,
                 produto_id: x.id,
-                quantidade_solicitada: x.qty
+                quantidade_solicitada: x.qty,
+                valor_unitario: x.valorUnit,
+                subtotal: x.tipoPrecificacao === "FIXO" ? x.qty * x.valorUnit : 0
               });
             }
           }
@@ -2099,7 +3132,7 @@ function renderAdminFornecedores(container) {
 
       card.append(btnWpp);
     } else {
-      card.append(el("p", { class: "page-subtitle", text: "Nenhum produto vinculado a este fornecedor abaixo do mínimo." }));
+      card.append(el("p", { class: "page-subtitle", text: "Nenhum produto vinculado a este fornecedor ainda." }));
     }
 
     container.append(card);
@@ -2108,48 +3141,203 @@ function renderAdminFornecedores(container) {
   renderRecebimentos(container);
 }
 
-// ==================== ABA ADMIN: FUNCIONÁRIOS (VALES, PAGAMENTOS, MENSAGENS, FOLGAS) ====================
+// ==================== ABA ADMIN: FUNCIONÁRIOS (PAGAMENTO COMPLETO, FALTAS, PONTO, VALES, MENSAGENS) ====================
+function abrirModalPagarFuncionario(u, valesEmAberto) {
+  const totalVales = valesEmAberto.reduce((a, b) => a + Number(b.valor || 0), 0);
+  const baseDefault = Number(u.valor_base_pagamento || 0);
+
+  openModal(`Pagar Funcionário — ${getUserDisplayName(u)}`, (body) => {
+    const brutoInp = createMoneyInput({ value: baseDefault, placeholder: "0,00" });
+    const abaterInp = createMoneyInput({ value: totalVales, placeholder: "0,00" });
+    const pagoEfetivoInp = createMoneyInput({
+      value: Math.max(baseDefault - totalVales, 0),
+      placeholder: "0,00"
+    });
+    const meioSel = el("select", {}, [
+      el("option", { value: "PIX", text: "PIX" }),
+      el("option", { value: "Dinheiro", text: "Dinheiro" }),
+      el("option", { value: "Cartão", text: "Cartão" })
+    ]);
+    const obsInp = el("input", { type: "text", placeholder: "Observação do pagamento (opcional)" });
+
+    const resumoBox = el("div", {
+      class: "card",
+      style: "background: var(--primary-soft); border: 1px solid var(--primary); margin-bottom: 0.75rem;"
+    });
+
+    const updateResumo = () => {
+      const bruto = parseMoneyInput(brutoInp.value);
+      const abater = parseMoneyInput(abaterInp.value);
+      const liquidoDeveria = Math.max(bruto - abater, 0);
+      const pagoAgora = parseMoneyInput(pagoEfetivoInp.value);
+      const faltaPagar = Math.max(liquidoDeveria - pagoAgora, 0);
+
+      resumoBox.innerHTML = "";
+      resumoBox.append(
+        el("div", { style: "display:flex; justify-content:space-between; margin-bottom:0.25rem;" }, [
+          el("span", { text: "1. Deveria pagar (Bruto):" }),
+          el("strong", { text: formatMoney(bruto) })
+        ]),
+        el("div", { style: "display:flex; justify-content:space-between; margin-bottom:0.25rem; color:var(--danger);" }, [
+          el("span", { text: "2. Total a abater (Vales):" }),
+          el("strong", { text: `- ${formatMoney(abater)}` })
+        ]),
+        el("div", { style: "display:flex; justify-content:space-between; margin-bottom:0.25rem; font-size:1.05rem;" }, [
+          el("span", { text: "3. Deverá pagar (Líquido):" }),
+          el("strong", { text: formatMoney(liquidoDeveria) })
+        ]),
+        el("div", { style: "display:flex; justify-content:space-between; margin-bottom:0.25rem; color:var(--success);" }, [
+          el("span", { text: "4. Quanto pagou agora:" }),
+          el("strong", { text: formatMoney(pagoAgora) })
+        ]),
+        el("div", { style: "display:flex; justify-content:space-between; border-top:1px solid var(--border); padding-top:0.35rem;" }, [
+          el("span", { text: "Restante a pagar:" }),
+          el("strong", {
+            style: `color:${faltaPagar > 0 ? "var(--danger)" : "var(--success)"};`,
+            text: faltaPagar > 0 ? formatMoney(faltaPagar) : "Quitado (R$ 0,00)"
+          })
+        ])
+      );
+    };
+
+    brutoInp.addEventListener("input", () => {
+      const b = parseMoneyInput(brutoInp.value);
+      const a = parseMoneyInput(abaterInp.value);
+      const liq = Math.max(b - a, 0);
+      pagoEfetivoInp.value = liq > 0 ? formatMoneyInputStr(String(Math.round(liq * 100))) : "";
+      updateResumo();
+    });
+    abaterInp.addEventListener("input", updateResumo);
+    pagoEfetivoInp.addEventListener("input", updateResumo);
+    updateResumo();
+
+    const btnConfirmarPgto = el("button", {
+      type: "button",
+      class: "btn btn-success btn-block",
+      text: "✓ Confirmar Pagamento e Zerar Vales Abatidos",
+      onClick: async () => {
+        const bruto = parseMoneyInput(brutoInp.value);
+        const abater = parseMoneyInput(abaterInp.value);
+        const liquidoDeveria = Math.max(bruto - abater, 0);
+        const pagoAgora = parseMoneyInput(pagoEfetivoInp.value);
+        const faltaPagar = Math.max(liquidoDeveria - pagoAgora, 0);
+
+        if (bruto <= 0 && pagoAgora <= 0) {
+          showToast("Informe o valor do pagamento.", "error");
+          return;
+        }
+
+        const { error } = await safeDbInsert("pagamentos_funcionarios", {
+          usuario_id: u.id,
+          tipo_pagamento: u.forma_pagamento_salario || "SALARIO",
+          forma_pagamento: meioSel.value,
+          valor: pagoAgora,
+          valor_bruto: bruto,
+          valor_abatido: abater,
+          valor_liquido_devido: liquidoDeveria,
+          saldo_restante: faltaPagar,
+          data_pagamento: new Date().toISOString().slice(0, 10),
+          observacao: obsInp.value.trim() || `Bruto: ${formatMoney(bruto)} | Abatido: ${formatMoney(abater)} | Restante: ${formatMoney(faltaPagar)}`,
+          status: faltaPagar > 0 ? "PARCIAL" : "PAGO",
+          registrado_por: state.profile.id
+        });
+
+        if (error) {
+          showToast(`Erro ao registrar pagamento: ${error.message}`, "error");
+          return;
+        }
+
+        // Marca os vales anteriores como ABATIDO para zerar o total a abater
+        for (const v of valesEmAberto) {
+          await safeDbUpdate("pagamentos_funcionarios", { status: "ABATIDO" }, "id", v.id);
+        }
+
+        // Atualiza próxima data de pagamento se recorrente
+        const proxData = computeNextPaymentDate({
+          recorrencia: u.recorrencia_pagamento,
+          diaMes: u.dia_pagamento,
+          diaSemana: u.dia_semana_pagamento
+        });
+        if (proxData) {
+          await safeDbUpdate("usuarios", { proxima_data_pagamento: proxData }, "id", u.id);
+        }
+
+        closeModal();
+        showToast("Pagamento registrado e total a abater zerado!", "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    body.append(
+      resumoBox,
+      el("div", { class: "grid-3" }, [
+        formField("Deveria pagar (Bruto R$)", brutoInp, { required: true }),
+        formField("Abater vales (R$)", abaterInp),
+        formField("Quanto pagou agora (R$)", pagoEfetivoInp, { required: true })
+      ]),
+      formField("Forma de pagamento", meioSel),
+      formField("Observação", obsInp),
+      btnConfirmarPgto
+    );
+  });
+}
+
 function renderAdminFuncionariosPainel(container) {
   const funcionarios = state.usuarios.filter((u) => u.perfil !== "admin");
+  const listaEquipe = funcionarios.length ? funcionarios : state.usuarios;
   const userMap = Object.fromEntries(state.usuarios.map((u) => [u.id, u]));
 
-  const vales = state.pagamentosFunc.filter((p) => String(p.tipo_pagamento || "").toUpperCase() === "VALE");
+  const valesAbertos = state.pagamentosFunc.filter(
+    (p) => String(p.tipo_pagamento || "").toUpperCase() === "VALE" && p.status !== "ABATIDO"
+  );
   const pagamentosNormais = state.pagamentosFunc.filter((p) => String(p.tipo_pagamento || "").toUpperCase() !== "VALE");
-  const totalVales = vales.reduce((acc, v) => acc + Number(v.valor || 0), 0);
+  const totalVales = valesAbertos.reduce((acc, v) => acc + Number(v.valor || 0), 0);
   const totalPagos = pagamentosNormais.reduce((acc, p) => acc + Number(p.valor || 0), 0);
 
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "👷 Funcionários — Vales, Pagamentos e Mensagens" }),
-        el("p", { class: "page-subtitle", text: "Acompanhe adiantamentos para desconto no mês, pagamentos, folgas e mensagens enviadas" })
+        el("h2", { class: "page-title", text: "👷 Funcionários — Pagamentos, Vales, Faltas e Ponto" }),
+        el("p", { class: "page-subtitle", text: "Controle de abatimento de vales, faltas, fotos de entrada e mensagens" })
       ])
     ]),
     el("div", { class: "stats-grid" }, [
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Vales / Adiantamentos" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalVales) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Salários / Diárias Pagos" }), el("div", { class: "stat-value", text: formatMoney(totalPagos) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Mensagens Enviadas" }), el("div", { class: "stat-value", text: String(state.mensagens.length) })])
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Vales em Aberto" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalVales) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total Pago à Equipe" }), el("div", { class: "stat-value", text: formatMoney(totalPagos) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Faltas Registradas" }), el("div", { class: "stat-value", text: String(state.faltas.length) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Entradas com Foto" }), el("div", { class: "stat-value", text: String(state.registrosPonto.length) })])
     ])
   );
 
-  // Resumo por funcionário
+  // Resumo por funcionário com botão de Pagar (abatendo vales e zerando)
   const resumoCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "📋 Resumo por Funcionário" })
   ]);
-  for (const u of (funcionarios.length ? funcionarios : state.usuarios)) {
-    const uVales = vales.filter((v) => v.usuario_id === u.id).reduce((a, b) => a + Number(b.valor || 0), 0);
-    const uPagos = pagamentosNormais.filter((p) => p.usuario_id === u.id).reduce((a, b) => a + Number(b.valor || 0), 0);
+  for (const u of listaEquipe) {
+    const uValesList = valesAbertos.filter((v) => v.usuario_id === u.id);
+    const uVales = uValesList.reduce((a, b) => a + Number(b.valor || 0), 0);
+    const uFaltas = state.faltas.filter((f) => f.usuario_id === u.id).length;
 
     resumoCard.append(
       el("div", { class: "item-row" }, [
         el("div", { class: "item-top" }, [
           el("div", {}, [
             el("strong", { text: getUserDisplayName(u) }),
-            el("div", { class: "page-subtitle", text: `Perfil: ${u.perfil} • WhatsApp: ${u.telefone_wpp || "Não cadastrado"}` })
+            el("div", {
+              class: "page-subtitle",
+              text: `Modalidade: ${u.forma_pagamento_salario || "MENSAL"} (${formatMoney(u.valor_base_pagamento || 0)}) • ${formatRecorrenciaLabel(u)}${u.proxima_data_pagamento ? ` • Próx: ${formatDateBR(u.proxima_data_pagamento)}` : ""}`
+            })
           ]),
-          el("div", { style: "display:flex; gap:0.4rem; flex-wrap:wrap;" }, [
-            el("span", { class: "badge badge-danger", text: `Vales a abater: ${formatMoney(uVales)}` }),
-            el("span", { class: "badge badge-success", text: `Pago: ${formatMoney(uPagos)}` })
+          el("div", { style: "display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;" }, [
+            el("span", { class: "badge badge-danger", text: `A abater: ${formatMoney(uVales)}` }),
+            el("span", { class: "badge badge-neutral", text: `Faltas: ${uFaltas}` }),
+            el("button", {
+              type: "button",
+              class: "btn btn-success btn-sm",
+              text: "💵 Pagar Funcionário",
+              onClick: () => abrirModalPagarFuncionario(u, uValesList)
+            })
           ])
         ])
       ])
@@ -2159,19 +3347,14 @@ function renderAdminFuncionariosPainel(container) {
 
   const gridActions = el("div", { class: "grid-2" });
 
-  // Card Lançar Vale / Pagamento
-  const pagCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "💸 Lançar Vale ou Pagamento" })]);
+  // Card 1: Lançar Vale + Registrar Falta
+  const leftCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "💸 Lançar Vale & 🚫 Registrar Falta" })
+  ]);
+
   const funcSel = el("select", {}, [
     el("option", { value: "", text: "Selecione o funcionário..." }),
-    ...(funcionarios.length ? funcionarios : state.usuarios).map((u) =>
-      el("option", { value: u.id, text: `${getUserDisplayName(u)} (${u.perfil})` })
-    )
-  ]);
-  const tipoSel = el("select", {}, [
-    el("option", { value: "VALE", text: "Vale / Adiantamento (Abater no mês)" }),
-    el("option", { value: "SALARIO", text: "Salário" }),
-    el("option", { value: "DIARIA", text: "Diária" }),
-    el("option", { value: "BONUS", text: "Bônus" })
+    ...listaEquipe.map((u) => el("option", { value: u.id, text: getUserDisplayName(u) }))
   ]);
   const meioSel = el("select", {}, [
     el("option", { value: "Dinheiro", text: "Dinheiro" }),
@@ -2183,53 +3366,93 @@ function renderAdminFuncionariosPainel(container) {
   const dataInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
   const obsInp = el("input", { type: "text", placeholder: "Observação (ex: 2 coxinhas, 1 pastel e 1 suco)" });
 
-  const btnLancarPag = el("button", {
+  const btnLancarVale = el("button", {
     type: "button",
-    class: "btn btn-success btn-block",
-    text: "Registrar Lançamento",
+    class: "btn btn-primary btn-block",
+    text: "Registrar Vale / Adiantamento",
     onClick: async () => {
       const valor = parseMoneyInput(valInp.value);
       if (!funcSel.value || valor <= 0) {
         showToast("Selecione o funcionário e informe um valor válido.", "error");
         return;
       }
-      const { error } = await supabase.from("pagamentos_funcionarios").insert({
+      const { error } = await safeDbInsert("pagamentos_funcionarios", {
         usuario_id: funcSel.value,
-        tipo_pagamento: tipoSel.value,
+        tipo_pagamento: "VALE",
         forma_pagamento: meioSel.value,
         valor,
         data_pagamento: dataInp.value || new Date().toISOString().slice(0, 10),
         observacao: obsInp.value.trim() || (meioSel.value === "Itens" ? "Pegou itens" : null),
-        status: tipoSel.value === "VALE" ? "ABATER" : "PAGO",
+        status: "ABATER",
         registrado_por: state.profile.id
       });
       if (error) {
-        showToast(`Erro ao registrar: ${error.message}`, "error");
+        showToast(`Erro ao registrar vale: ${error.message}`, "error");
         return;
       }
       valInp.value = "";
       obsInp.value = "";
-      showToast("Lançamento registrado!", "success");
+      showToast("Vale registrado!", "success");
       await loadAllData();
       renderMain();
     }
   });
 
-  pagCard.append(
-    el("div", { class: "form-group" }, [el("label", { text: "Funcionário" }), funcSel]),
-    el("div", { class: "grid-2" }, [
-      el("div", { class: "form-group" }, [el("label", { text: "Tipo" }), tipoSel]),
-      el("div", { class: "form-group" }, [el("label", { text: "O que pegou / Meio" }), meioSel])
+  // Seção Registrar Falta de Funcionário
+  const faltaDataInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+  const faltaJustSel = el("select", {}, [
+    el("option", { value: "false", text: "Falta Não Justificada" }),
+    el("option", { value: "true", text: "Falta Justificada (Atestado/Acordo)" })
+  ]);
+  const faltaMotivoInp = el("input", { type: "text", placeholder: "Motivo da falta (opcional)" });
+
+  const btnRegistrarFalta = el("button", {
+    type: "button",
+    class: "btn btn-danger btn-block",
+    text: "🚫 Registrar Falta do Funcionário",
+    onClick: async () => {
+      if (!funcSel.value) {
+        showToast("Selecione o funcionário acima antes de registrar a falta.", "error");
+        return;
+      }
+      const { error } = await safeDbInsert("faltas_funcionarios", {
+        usuario_id: funcSel.value,
+        data_falta: faltaDataInp.value || new Date().toISOString().slice(0, 10),
+        justificada: faltaJustSel.value === "true",
+        motivo: faltaMotivoInp.value.trim() || null,
+        registrado_por: state.profile.id
+      });
+      if (error) {
+        showToast(`Erro ao registrar falta: ${error.message}`, "error");
+        return;
+      }
+      faltaMotivoInp.value = "";
+      showToast("Falta registrada!", "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
+
+  leftCard.append(
+    formField("Funcionário", funcSel, { required: true }),
+    el("div", { class: "grid-3" }, [
+      formField("O que pegou?", meioSel),
+      formField("Valor do Vale (R$)", valInp),
+      formField("Data do Vale", dataInp)
     ]),
+    formField("Observação do Vale", obsInp),
+    btnLancarVale,
+    el("hr", { style: "border:none; border-top:1px solid var(--border); margin:0.9rem 0;" }),
+    el("h4", { style: "margin-bottom:0.5rem;", text: "🚫 Registrar Falta" }),
     el("div", { class: "grid-2" }, [
-      el("div", { class: "form-group" }, [el("label", { text: "Valor (R$)" }), valInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Data" }), dataInp])
+      formField("Data da Falta", faltaDataInp),
+      formField("Tipo de Falta", faltaJustSel)
     ]),
-    el("div", { class: "form-group" }, [el("label", { text: "Observação (especifique os itens ou motivo)" }), obsInp]),
-    btnLancarPag
+    formField("Motivo / Observação da Falta", faltaMotivoInp),
+    btnRegistrarFalta
   );
 
-  // Card Mensagem / Folga
+  // Card 2: Mensagens & Escala de Folgas
   const msgCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "💬 Mensagens & Escala de Folgas" })]);
   const destSel = el("select", {}, [
     el("option", { value: "", text: "📢 Aviso Geral (Todos)" }),
@@ -2247,7 +3470,7 @@ function renderAdminFuncionariosPainel(container) {
         showToast("Preencha título e mensagem.", "error");
         return;
       }
-      const { error } = await supabase.from("mensagens_equipe").insert({
+      const { error } = await safeDbInsert("mensagens_equipe", {
         remetente_id: state.profile.id,
         destinatario_id: destSel.value || null,
         tipo: destSel.value ? "MENSAGEM" : "AVISO",
@@ -2293,7 +3516,7 @@ function renderAdminFuncionariosPainel(container) {
         showToast("Escolha o funcionário no seletor acima e a data da folga.", "error");
         return;
       }
-      const { error } = await supabase.from("escalas_folga").upsert({
+      const { error } = await safeDbInsert("escalas_folga", {
         usuario_id: destSel.value,
         data_folga: folgaDate.value,
         observacao: folgaObs.value.trim() || null,
@@ -2311,20 +3534,93 @@ function renderAdminFuncionariosPainel(container) {
   });
 
   msgCard.append(
-    el("div", { class: "form-group" }, [el("label", { text: "Funcionário / Destinatário" }), destSel]),
-    el("div", { class: "form-group" }, [el("label", { text: "Título da Mensagem" }), tituloMsg]),
-    el("div", { class: "form-group" }, [el("label", { text: "Mensagem" }), corpoMsg]),
+    formField("Funcionário / Destinatário", destSel),
+    formField("Título da Mensagem", tituloMsg),
+    formField("Mensagem", corpoMsg),
     el("div", { style: "display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.75rem;" }, [btnSendApp, btnSendWpp]),
     el("hr", { style: "border:none; border-top:1px solid var(--border); margin:0.65rem 0;" }),
     el("div", { class: "grid-2" }, [
-      el("div", { class: "form-group" }, [el("label", { text: "Data da Folga" }), folgaDate]),
-      el("div", { class: "form-group" }, [el("label", { text: "Obs. Folga" }), folgaObs])
+      formField("Data da Folga", folgaDate),
+      formField("Obs. Folga", folgaObs)
     ]),
     btnFolga
   );
 
-  gridActions.append(pagCard, msgCard);
+  gridActions.append(leftCard, msgCard);
   container.append(gridActions);
+
+  // Registros de Entrada (Foto + GPS) para o Admin
+  const pontoCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "📸 Registros de Entrada da Equipe (Foto e Localização)" })
+  ]);
+  if (!state.registrosPonto.length) {
+    pontoCard.append(el("p", { class: "page-subtitle", text: "Nenhum registro de entrada enviado ainda." }));
+  } else {
+    for (const r of state.registrosPonto.slice(0, 20)) {
+      const nomeFunc = getUserDisplayName(userMap[r.usuario_id], "Funcionário");
+      const mapsLink = r.latitude && r.longitude
+        ? el("a", {
+            href: `https://www.google.com/maps?q=${r.latitude},${r.longitude}`,
+            target: "_blank",
+            rel: "noopener",
+            class: "btn btn-outline btn-sm",
+            text: "📍 Ver Mapa"
+          })
+        : null;
+
+      pontoCard.append(
+        el("div", { class: "item-row" }, [
+          el("div", { class: "item-top" }, [
+            el("div", { style: "display:flex; gap:0.75rem; align-items:center;" }, [
+              r.foto_base64
+                ? el("img", {
+                    src: r.foto_base64,
+                    alt: `Foto de entrada de ${nomeFunc}`,
+                    style: "width:54px; height:54px; object-fit:cover; border-radius:8px; border:1px solid var(--border);"
+                  })
+                : null,
+              el("div", {}, [
+                el("strong", { text: `${nomeFunc} — ${formatDateTime(r.criado_em)}` }),
+                el("div", {
+                  class: "page-subtitle",
+                  text: `${r.latitude ? `GPS: ${Number(r.latitude).toFixed(5)}, ${Number(r.longitude).toFixed(5)}` : "Sem GPS"}${r.observacao ? ` • ${r.observacao}` : ""}`
+                })
+              ])
+            ]),
+            mapsLink
+          ])
+        ])
+      );
+    }
+  }
+  container.append(pontoCard);
+
+  // Histórico de Faltas
+  const faltasCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "🚫 Histórico de Faltas" })
+  ]);
+  if (!state.faltas.length) {
+    faltasCard.append(el("p", { class: "page-subtitle", text: "Nenhuma falta registrada." }));
+  } else {
+    for (const fl of state.faltas.slice(0, 20)) {
+      const nomeFunc = getUserDisplayName(userMap[fl.usuario_id], "Funcionário");
+      faltasCard.append(
+        el("div", { class: "item-row" }, [
+          el("div", { class: "item-top" }, [
+            el("div", {}, [
+              el("strong", { text: `${nomeFunc} — ${formatDateBR(fl.data_falta)}` }),
+              fl.motivo ? el("div", { class: "page-subtitle", text: fl.motivo }) : null
+            ]),
+            el("span", {
+              class: `badge ${fl.justificada ? "badge-info" : "badge-danger"}`,
+              text: fl.justificada ? "Justificada" : "Não Justificada"
+            })
+          ])
+        ])
+      );
+    }
+  }
+  container.append(faltasCard);
 
   // Histórico de Vales e Pagamentos
   const histPagCard = el("div", { class: "card" }, [
@@ -2337,143 +3633,71 @@ function renderAdminFuncionariosPainel(container) {
       const isVale = String(pg.tipo_pagamento || "").toUpperCase() === "VALE";
       const nomeFunc = getUserDisplayName(userMap[pg.usuario_id], "Funcionário");
       histPagCard.append(
-        el("div", { class: `item-row ${isVale ? "alert-low" : ""}` }, [
+        el("div", { class: `item-row ${isVale && pg.status !== "ABATIDO" ? "alert-low" : ""}` }, [
           el("div", { class: "item-top" }, [
             el("div", {}, [
               el("strong", { text: `${nomeFunc} — ${isVale ? "VALE / ADIANTAMENTO" : pg.tipo_pagamento}` }),
               el("div", { class: "page-subtitle", text: `${formatDateBR(pg.data_pagamento)} • ${pg.forma_pagamento || "Dinheiro"}${pg.observacao ? ` • ${pg.observacao}` : ""}` })
             ]),
-            el("span", { class: `badge ${isVale ? "badge-danger" : "badge-success"}`, text: formatMoney(pg.valor) })
+            el("div", { style: "display:flex; gap:0.35rem; align-items:center;" }, [
+              isVale
+                ? el("span", { class: `badge ${pg.status === "ABATIDO" ? "badge-neutral" : "badge-warning"}`, text: pg.status === "ABATIDO" ? "Abatido" : "Em aberto" })
+                : null,
+              el("span", { class: `badge ${isVale ? "badge-danger" : "badge-success"}`, text: formatMoney(pg.valor) })
+            ])
           ])
         ])
       );
     }
   }
   container.append(histPagCard);
-
-  // Histórico de Mensagens Enviadas
-  const histMsgCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "📨 Mensagens Enviadas" })
-  ]);
-  if (!state.mensagens.length) {
-    histMsgCard.append(el("p", { class: "page-subtitle", text: "Nenhuma mensagem enviada ainda." }));
-  } else {
-    for (const m of state.mensagens.slice(0, 25)) {
-      const destNome = m.destinatario_id ? getUserDisplayName(userMap[m.destinatario_id], "Funcionário") : "Todos (Aviso Geral)";
-      histMsgCard.append(
-        el("div", { class: "item-row" }, [
-          el("div", { class: "item-top" }, [
-            el("strong", { text: `${m.titulo} → ${destNome}` }),
-            el("span", { class: `badge ${m.lida ? "badge-success" : "badge-warning"}`, text: m.lida ? "Lida" : "Não lida" })
-          ]),
-          el("p", { class: "page-subtitle", style: "margin-top:0.2rem;", text: `${m.conteudo} (${formatDateTime(m.criado_em)})` })
-        ])
-      );
-    }
-  }
-  container.append(histMsgCard);
 }
 
-// ==================== ABA ADMIN: CADASTRAR EQUIPE ====================
-function renderAdminCadastrarEquipe(container) {
-  container.append(
-    el("div", { class: "page-header" }, [
-      el("div", {}, [
-        el("h2", { class: "page-title", text: "Cadastrar Membro da Equipe" }),
-        el("p", { class: "page-subtitle", text: "Crie logins para funcionários, compradores ou administradores" })
-      ])
-    ])
-  );
-
-  const cadCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Novo Usuário" })]);
-  const nomeInp = el("input", { type: "text", placeholder: "Nome completo ou apelido" });
-  const userInp = el("input", { type: "text", placeholder: "Usuário de login (ex: joao, salao)" });
-  const passInp = el("input", { type: "password", placeholder: "Senha do Usuário", autocomplete: "new-password" });
-  const roleSel = el("select", {}, [
-    el("option", { value: "funcionario", text: "Funcionário" }),
-    el("option", { value: "comprador", text: "Comprador" }),
-    el("option", { value: "admin", text: "Administrador" })
-  ]);
-  const wppInp = el("input", { type: "tel", placeholder: "WhatsApp (ex: 73999999999)" });
-
-  const btnCriarUser = el("button", {
-    type: "button",
-    class: "btn btn-primary",
-    text: "Criar Usuário",
-    onClick: async () => {
-      const loginClean = userInp.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
-      const pass = passInp.value;
-      if (!nomeInp.value.trim() || !loginClean || pass.length < 6) {
-        showToast("Preencha nome, usuário e senha do usuário (mín. 6 caracteres).", "error");
-        return;
-      }
-
-      const email = `${loginClean}${INTERNAL_EMAIL_DOMAIN}`;
-      const { data: authData, error: authErr } = await adminProvisionClient.auth.signUp({
-        email,
-        password: pass
-      });
-
-      if (authErr || !authData?.user?.id) {
-        showToast(`Erro ao criar acesso: ${authErr?.message || "falha no auth"}`, "error");
-        return;
-      }
-
-      const phone = normalizePhoneBR(wppInp.value);
-      const { error: profErr } = await supabase.from("usuarios").insert({
-        id: authData.user.id,
-        username: loginClean,
-        nome_completo: nomeInp.value.trim(),
-        perfil: roleSel.value,
-        telefone_wpp: phone || null,
-        ativo: true
-      });
-
-      if (profErr) {
-        showToast(`Usuário criado no Auth, mas houve erro no perfil: ${profErr.message}`, "error");
-        return;
-      }
-
-      nomeInp.value = "";
-      userInp.value = "";
-      passInp.value = "";
-      wppInp.value = "";
-      showToast(`Usuário "${loginClean}" cadastrado!`, "success");
-      await loadAllData();
-      renderMain();
-    }
-  });
-
-  cadCard.append(
-    el("div", { class: "grid-3" }, [
-      el("div", { class: "form-group" }, [el("label", { text: "Nome" }), nomeInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Usuário" }), userInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Senha do Usuário" }), passInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Perfil" }), roleSel]),
-      el("div", { class: "form-group" }, [el("label", { text: "Telefone WhatsApp" }), wppInp])
-    ]),
-    btnCriarUser
-  );
-  container.append(cadCard);
-}
-
-// ==================== ABA ADMIN: PRODUTOS (COM EXCLUSÃO) ====================
+// ==================== ABA ADMIN: PRODUTOS (COM CATEGORIA DROPDOWN + EMOJI + IHM) ====================
 function renderAdminProdutos(container) {
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "Produtos e Subgrupos" }),
-        el("p", { class: "page-subtitle", text: "Cadastre, consulte ou exclua insumos por subgrupo (Limpeza, Recheio, Embalagem etc.)" })
+        el("h2", { class: "page-title", text: "Produtos e Categorias" }),
+        el("p", { class: "page-subtitle", text: "Cadastre produtos com emoji, categoria e fornecedor" })
       ])
     ])
   );
 
   const formCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Novo Produto" })]);
-  const nomeInp = el("input", { type: "text", placeholder: "Ex: Carne moída, Detergente, Saco Pastel" });
-  const subInp = el("input", { type: "text", placeholder: "Ex: Recheio, Limpeza, Embalagem" });
-  const unInp = el("input", { type: "text", value: "un", placeholder: "kg, g, L, un, pct" });
+  const emojiInp = el("input", {
+    type: "text",
+    maxLength: "4",
+    value: "🥟",
+    placeholder: "🥟",
+    style: "text-align:center; font-size:1.25rem;"
+  });
+  const nomeInp = el("input", { type: "text", placeholder: "Ex: Carne moída, Caldo de Cana, Queijo" });
+
+  // Categoria como Dropdown + opção de criar nova categoria
+  const catSel = el("select", {}, [
+    ...getAllSubgrupos().map((c) => el("option", { value: c, text: c })),
+    el("option", { value: "__NOVA__", text: "+ Criar nova categoria..." })
+  ]);
+  const novaCatInp = el("input", { type: "text", placeholder: "Digite o nome da nova categoria" });
+  const novaCatWrap = formField("Nome da Nova Categoria", novaCatInp, { required: true });
+  novaCatWrap.classList.add("hidden");
+
+  catSel.addEventListener("change", () => {
+    novaCatWrap.classList.toggle("hidden", catSel.value !== "__NOVA__");
+    if (catSel.value === "__NOVA__") novaCatInp.focus();
+  });
+
+  const unInp = el("input", { type: "text", value: "un", placeholder: "un, kg, L, pct" });
   const minInp = el("input", { type: "number", step: "any", min: "0", value: "5" });
   const qtdInp = el("input", { type: "number", step: "any", min: "0", value: "0" });
+
+  const tipoPrecoSel = el("select", {}, [
+    el("option", { value: "FIXO", text: "Preço Fixo por Unidade/Litro" }),
+    el("option", { value: "VARIAVEL", text: "Valor Variável (ex: Por peso na entrega)" })
+  ]);
+  const precoPadraoInp = createMoneyInput({ value: 0, placeholder: "0,00" });
+
   const fornSel = el("select", {}, [
     el("option", { value: "", text: "Sem fornecedor específico (Mercado)" }),
     ...state.fornecedores.filter((f) => f.ativo !== false).map((f) => el("option", { value: f.id, text: f.nome }))
@@ -2486,23 +3710,44 @@ function renderAdminProdutos(container) {
     onClick: async () => {
       if (!nomeInp.value.trim()) {
         showToast("Informe o nome do produto.", "error");
+        nomeInp.focus();
         return;
       }
-      const { error } = await supabase.from("produtos").insert({
+
+      let categoriaFinal = catSel.value;
+      if (categoriaFinal === "__NOVA__") {
+        categoriaFinal = novaCatInp.value.trim();
+        if (!categoriaFinal) {
+          showToast("Digite o nome da nova categoria.", "error");
+          novaCatInp.focus();
+          return;
+        }
+        await safeDbInsert("categorias", { nome: categoriaFinal, ativo: true });
+      }
+
+      const { error } = await safeDbInsert("produtos", {
         nome: nomeInp.value.trim(),
-        subgrupo: subInp.value.trim() || "Geral",
+        emoji: emojiInp.value.trim() || "🥟",
+        subgrupo: categoriaFinal || "Geral",
+        categoria_nome: categoriaFinal || "Geral",
         unidade: unInp.value.trim() || "un",
         limite_minimo: Number(minInp.value || 0),
         quantidade_atual: Number(qtdInp.value || 0),
+        tipo_precificacao: tipoPrecoSel.value,
+        preco_padrao: parseMoneyInput(precoPadraoInp.value),
         fornecedor_id: fornSel.value || null,
         ativo: true
       });
+
       if (error) {
         showToast(`Erro ao cadastrar produto: ${error.message}`, "error");
         return;
       }
+
       nomeInp.value = "";
+      novaCatInp.value = "";
       qtdInp.value = "0";
+      precoPadraoInp.value = "";
       showToast("Produto cadastrado!", "success");
       await loadAllData();
       renderMain();
@@ -2511,12 +3756,20 @@ function renderAdminProdutos(container) {
 
   formCard.append(
     el("div", { class: "grid-3" }, [
-      el("div", { class: "form-group" }, [el("label", { text: "Nome do Produto" }), nomeInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Subgrupo" }), subInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Unidade" }), unInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Limite Mínimo" }), minInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Quantidade Inicial" }), qtdInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Fornecedor" }), fornSel])
+      formField("Emoji do Item", emojiInp, { helpText: "Ex: 🥟 🥤 🧀 🥩 🧽" }),
+      formField("Nome do Produto", nomeInp, { required: true }),
+      formField("Categoria", catSel, { required: true })
+    ]),
+    novaCatWrap,
+    el("div", { class: "grid-3" }, [
+      formField("Unidade", unInp, { helpText: "un, kg, L, pct..." }),
+      formField("Limite Mínimo", minInp),
+      formField("Quantidade Inicial", qtdInp)
+    ]),
+    el("div", { class: "grid-3" }, [
+      formField("Fornecedor", fornSel),
+      formField("Tipo de Preço", tipoPrecoSel),
+      formField("Preço Padrão (R$)", precoPadraoInp)
     ]),
     btnSave
   );
@@ -2539,11 +3792,14 @@ function renderAdminProdutos(container) {
     });
 
     container.append(
-      el("div", { class: `item-row ${isLowStock(p) ? "alert-low" : ""} ${isStale(p) ? "alert-stale" : ""}` }, [
+      el("div", { class: `item-row ${isLowStock(p) ? "alert-low" : ""}` }, [
         el("div", { class: "item-top" }, [
           el("div", {}, [
-            el("strong", { text: p.nome }),
-            el("div", { class: "page-subtitle", text: `Saldo: ${p.quantidade_atual ?? 0} ${p.unidade || "un"} • Mínimo: ${p.limite_minimo ?? 0}` })
+            el("strong", { text: getProdutoLabelWithEmoji(p) }),
+            el("div", {
+              class: "page-subtitle",
+              text: `Saldo: ${p.quantidade_atual ?? 0} ${p.unidade || "un"} • Mínimo: ${p.limite_minimo ?? 0}${Number(p.preco_padrao || 0) > 0 ? ` • Preço: ${formatMoney(p.preco_padrao)}` : ""}`
+            })
           ]),
           el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
             el("span", { class: "badge badge-info", text: getSubgrupo(p) }),
@@ -2555,14 +3811,27 @@ function renderAdminProdutos(container) {
   }
 }
 
-// ==================== ABA ADMIN: FINANCEIRO, FECHAMENTO DE CAIXA & CARTÃO ====================
+// ==================== ABA ADMIN: FINANCEIRO, GRÁFICOS, PERÍODO & DÍVIDAS ====================
+function isDateInFilterRange(dateIso) {
+  const ini = state.filters.finDataIni;
+  const fim = state.filters.finDataFim;
+  if (!ini && !fim) return true;
+  if (!dateIso) return false;
+  const dStr = String(dateIso).slice(0, 10);
+  if (ini && dStr < ini) return false;
+  if (fim && dStr > fim) return false;
+  return true;
+}
+
 function getAllMoneyMovements() {
   const fornMap = Object.fromEntries(state.fornecedores.map((f) => [f.id, f]));
   const userMap = Object.fromEntries(state.usuarios.map((u) => [u.id, u]));
   const items = [];
 
-  // Entradas do Fechamento de Caixa e Entradas Diretas por Cartão
   for (const fc of state.fechamentosCaixa) {
+    const refDate = fc.data_fim || fc.data_inicio || fc.criado_em;
+    if (!isDateInFilterRange(refDate)) continue;
+
     const periodoLabel = fc.data_inicio === fc.data_fim
       ? formatDateBR(fc.data_inicio)
       : `${formatDateBR(fc.data_inicio)} até ${formatDateBR(fc.data_fim)}`;
@@ -2570,41 +3839,45 @@ function getAllMoneyMovements() {
     if (Number(fc.valor_dinheiro || 0) > 0) {
       items.push({
         tipo: "ENTRADA",
+        categoriaSaida: null,
         origem: "Entrada Caixa (Dinheiro)",
         descricao: `${periodoLabel}${fc.observacao ? ` • ${fc.observacao}` : ""}`,
         valor: Number(fc.valor_dinheiro),
         metodo: "dinheiro",
-        data: fc.criado_em || fc.data_fim
+        data: refDate
       });
     }
     if (Number(fc.valor_cartao || 0) > 0) {
       items.push({
         tipo: "ENTRADA",
+        categoriaSaida: null,
         origem: "Entrada Cartão",
         descricao: `${periodoLabel}${fc.observacao ? ` • ${fc.observacao}` : ""}`,
         valor: Number(fc.valor_cartao),
         metodo: "cartao",
-        data: fc.criado_em || fc.data_fim
+        data: refDate
       });
     }
     if (Number(fc.valor_pix || 0) > 0) {
       items.push({
         tipo: "ENTRADA",
+        categoriaSaida: null,
         origem: "Entrada Caixa (PIX)",
         descricao: `${periodoLabel}${fc.observacao ? ` • ${fc.observacao}` : ""}`,
         valor: Number(fc.valor_pix),
         metodo: "pix",
-        data: fc.criado_em || fc.data_fim
+        data: refDate
       });
     }
   }
 
-  // Saídas: Compras em Mercado
   for (const c of state.compras) {
+    if (!isDateInFilterRange(c.criado_em)) continue;
     const metodoStr = getCompraFormaPagamento(c);
     const parc = Number(c.parcelas || 1);
     items.push({
       tipo: "SAIDA",
+      categoriaSaida: "MERCADO",
       origem: `Compra em Mercado (${parc}x)`,
       descricao: `${c.local_compra_nome || "Mercado"} • Por ${getUserDisplayName(userMap[c.comprador_id], "Equipe")}`,
       valor: Number(c.valor_total || 0),
@@ -2613,29 +3886,33 @@ function getAllMoneyMovements() {
     });
   }
 
-  // Saídas: Pagamentos a Fornecedores
   for (const pf of state.pagamentosForn) {
+    const refDate = pf.data_pagamento || pf.criado_em;
+    if (!isDateInFilterRange(refDate)) continue;
     items.push({
       tipo: "SAIDA",
+      categoriaSaida: "FORNECEDORES",
       origem: "Pagamento a Fornecedor",
       descricao: `${fornMap[pf.fornecedor_id]?.nome || "Fornecedor"}${pf.observacao ? ` • ${pf.observacao}` : ""}`,
       valor: Number(pf.valor || 0),
       metodo: classifyMethod(pf.forma_pagamento),
-      data: pf.data_pagamento || pf.criado_em
+      data: refDate
     });
   }
 
-  // Saídas: Pagamentos e Vales de Funcionários (somente saídas financeiras; consumo de itens não sai do caixa)
   for (const pe of state.pagamentosFunc) {
+    const refDate = pe.data_pagamento || pe.criado_em;
+    if (!isDateInFilterRange(refDate)) continue;
     const metodo = classifyMethod(pe.forma_pagamento);
     if (metodo === "itens") continue;
     items.push({
       tipo: "SAIDA",
+      categoriaSaida: "FUNCIONARIOS",
       origem: `Equipe (${pe.tipo_pagamento || "Pagamento"})`,
       descricao: `${getUserDisplayName(userMap[pe.usuario_id], "Funcionário")}${pe.observacao ? ` • ${pe.observacao}` : ""}`,
       valor: Number(pe.valor || 0),
       metodo,
-      data: pe.data_pagamento || pe.criado_em
+      data: refDate
     });
   }
 
@@ -2645,7 +3922,7 @@ function getAllMoneyMovements() {
 
 async function registrarEntradaCartaoDireta({ valor, dataRef, observacao }) {
   const d = dataRef || new Date().toISOString().slice(0, 10);
-  const { error } = await supabase.from("fechamentos_caixa").insert({
+  const { error } = await safeDbInsert("fechamentos_caixa", {
     data_inicio: d,
     data_fim: d,
     valor_dinheiro: 0,
@@ -2697,10 +3974,10 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
 
   entryCard.append(
     el("div", { class: "grid-2" }, [
-      el("div", { class: "form-group" }, [el("label", { text: "Valor de Entrada (R$)" }), valCartaoInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Data" }), dtCartaoInp])
+      formField("Valor de Entrada (R$)", valCartaoInp, { required: true }),
+      formField("Data", dtCartaoInp)
     ]),
-    el("div", { class: "form-group" }, [el("label", { text: "Observação" }), obsCartaoInp]),
+    formField("Observação", obsCartaoInp),
     btnAddCartao
   );
 
@@ -2723,9 +4000,10 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
     ])
   ]);
 
-  const canvasEl = el("canvas", { id: "chart-cartao-financeiro", style: "max-height: 280px;" });
+  // Gráfico em PIZZA para o cartão
+  const canvasEl = el("canvas", { id: "chart-cartao-pizza", style: "max-height: 290px;" });
   const chartCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "📈 Gráfico — Cartão (Entrada, Saída e Saldo)" }),
+    el("h3", { class: "card-title", text: "🥧 Gráfico em Pizza — Cartão (Entrada, Saída e Saldo)" }),
     canvasEl
   ]);
 
@@ -2733,37 +4011,27 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
 
   if (typeof window.Chart === "function") {
     state.charts.cartaoChart = new window.Chart(canvasEl.getContext("2d"), {
-      type: "bar",
+      type: "pie",
       data: {
-        labels: ["Entrada", "Saída", "Saldo"],
+        labels: ["Entrada no Cartão", "Saída no Cartão", "Saldo Disponível"],
         datasets: [
           {
-            label: "Cartão (R$)",
-            data: [entCartao, saiCartao, saldoCartao],
+            data: [Math.max(entCartao, 0), Math.max(saiCartao, 0), Math.max(saldoCartao, 0)],
             backgroundColor: ["#16a34a", "#dc2626", "#2563eb"]
           }
         ]
       },
       options: {
         responsive: true,
-        maintainAspectRatio: false,
-        plugins: { legend: { display: false } }
+        maintainAspectRatio: false
       }
     });
-  } else {
-    chartCard.append(
-      el("p", {
-        class: "page-subtitle",
-        style: "margin-top:0.5rem;",
-        text: `Entrada: ${formatMoney(entCartao)} | Saída: ${formatMoney(saiCartao)} | Saldo: ${formatMoney(saldoCartao)}`
-      })
-    );
   }
 
   const cartaoMovs = allMovs.filter((m) => m.metodo === "cartao");
   const movCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "Extrato em Cartão" })]);
   if (!cartaoMovs.length) {
-    movCard.append(el("p", { class: "page-subtitle", text: "Nenhum lançamento em Cartão até o momento." }));
+    movCard.append(el("p", { class: "page-subtitle", text: "Nenhum lançamento em Cartão no período selecionado." }));
   } else {
     for (const mv of cartaoMovs) {
       const isIn = mv.tipo === "ENTRADA";
@@ -2786,6 +4054,191 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
   container.append(movCard);
 }
 
+// Dívidas e Obrigações do Admin (IPVA, IPTU, 13º, Cartão etc.)
+function renderAdminDividasSection(container) {
+  const formCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "📌 Cadastrar Dívida / Obrigação (IPVA, IPTU, 13º, Cartão...)" })
+  ]);
+
+  const titInp = el("input", { type: "text", placeholder: "Ex: IPVA Moto, IPTU Loja, 13º Funcionário, Fatura Cartão" });
+  const valTotInp = createMoneyInput({ placeholder: "0,00" });
+  const valPagoInp = createMoneyInput({ value: 0, placeholder: "0,00" });
+  const dtVencInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+  const recSel = el("select", {}, [
+    el("option", { value: "UNICA", text: "Única (Não se repete)" }),
+    el("option", { value: "MENSAL", text: "Todo mês (Mensal)" }),
+    el("option", { value: "ANUAL", text: "Todo ano (Anual)" }),
+    el("option", { value: "SEMANAL", text: "Toda semana (Semanal)" })
+  ]);
+  const statusSel = el("select", {}, [
+    el("option", { value: "NAO_PAGO", text: "Não Pago" }),
+    el("option", { value: "PARCIAL", text: "Pagamento Parcial" }),
+    el("option", { value: "PAGO", text: "Pago" })
+  ]);
+  const obsInp = el("input", { type: "text", placeholder: "Observação (opcional)" });
+
+  const btnSalvarDivida = el("button", {
+    type: "button",
+    class: "btn btn-primary btn-block",
+    text: "+ Salvar Dívida / Obrigação",
+    onClick: async () => {
+      const titulo = titInp.value.trim();
+      const valorTotal = parseMoneyInput(valTotInp.value);
+      const valorPago = parseMoneyInput(valPagoInp.value);
+      if (!titulo || valorTotal <= 0) {
+        showToast("Informe o título e o valor total da dívida.", "error");
+        return;
+      }
+
+      let st = statusSel.value;
+      if (valorPago >= valorTotal) st = "PAGO";
+      else if (valorPago > 0 && st === "NAO_PAGO") st = "PARCIAL";
+
+      const { error } = await safeDbInsert("dividas_admin", {
+        titulo,
+        valor_total: valorTotal,
+        valor_pago: valorPago,
+        data_vencimento: dtVencInp.value || new Date().toISOString().slice(0, 10),
+        recorrencia: recSel.value,
+        status: st,
+        observacao: obsInp.value.trim() || null,
+        criado_por: state.profile.id
+      });
+
+      if (error) {
+        showToast(`Erro ao salvar dívida: ${error.message}`, "error");
+        return;
+      }
+
+      titInp.value = "";
+      valTotInp.value = "";
+      valPagoInp.value = "";
+      obsInp.value = "";
+      showToast("Dívida cadastrada!", "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
+
+  formCard.append(
+    el("div", { class: "grid-3" }, [
+      formField("Descrição da Dívida", titInp, { required: true }),
+      formField("Valor Total (R$)", valTotInp, { required: true }),
+      formField("Já Pago (R$)", valPagoInp)
+    ]),
+    el("div", { class: "grid-3" }, [
+      formField("Data de Vencimento", dtVencInp, { required: true }),
+      formField("Recorrência", recSel),
+      formField("Status", statusSel)
+    ]),
+    formField("Observação", obsInp),
+    btnSalvarDivida
+  );
+  container.append(formCard);
+
+  // Lista de dívidas com atualização rápida de pagamento/status
+  const listCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "📋 Dívidas e Obrigações Cadastradas" })
+  ]);
+
+  if (!state.dividasAdmin.length) {
+    listCard.append(el("p", { class: "page-subtitle", text: "Nenhuma dívida cadastrada ainda." }));
+  } else {
+    for (const d of state.dividasAdmin) {
+      const tot = Number(d.valor_total || 0);
+      const pago = Number(d.valor_pago || 0);
+      const restante = Math.max(tot - pago, 0);
+      const badgeClass = d.status === "PAGO" ? "badge-success" : d.status === "PARCIAL" ? "badge-warning" : "badge-danger";
+      const statusLabel = d.status === "PAGO" ? "Pago" : d.status === "PARCIAL" ? "Pagamento Parcial" : "Não Pago";
+
+      const btnAbaterDiv = el("button", {
+        type: "button",
+        class: "btn btn-success btn-sm",
+        text: "Registrar Pagamento",
+        onClick: () => {
+          openModal(`Pagar Dívida — ${d.titulo}`, (body) => {
+            const pInp = createMoneyInput({ value: restante, placeholder: "0,00" });
+            const btnOk = el("button", {
+              type: "button",
+              class: "btn btn-success btn-block",
+              text: "Confirmar",
+              onClick: async () => {
+                const add = parseMoneyInput(pInp.value);
+                if (add <= 0) return;
+                const novoPago = pago + add;
+                const novoStatus = novoPago >= tot ? "PAGO" : "PARCIAL";
+                await safeDbUpdate(
+                  "dividas_admin",
+                  { valor_pago: novoPago, status: novoStatus },
+                  "id",
+                  d.id
+                );
+
+                // Se recorrente e foi quitada, cria automaticamente a próxima ocorrência
+                if (novoStatus === "PAGO" && d.recorrencia && d.recorrencia !== "UNICA") {
+                  const base = new Date(`${String(d.data_vencimento).slice(0, 10)}T12:00:00`);
+                  if (d.recorrencia === "MENSAL") base.setMonth(base.getMonth() + 1);
+                  else if (d.recorrencia === "ANUAL") base.setFullYear(base.getFullYear() + 1);
+                  else if (d.recorrencia === "SEMANAL") base.setDate(base.getDate() + 7);
+
+                  await safeDbInsert("dividas_admin", {
+                    titulo: d.titulo,
+                    valor_total: tot,
+                    valor_pago: 0,
+                    data_vencimento: base.toISOString().slice(0, 10),
+                    recorrencia: d.recorrencia,
+                    status: "NAO_PAGO",
+                    observacao: d.observacao,
+                    criado_por: state.profile.id
+                  });
+                }
+
+                closeModal();
+                showToast("Pagamento da dívida atualizado!", "success");
+                await loadAllData();
+                renderMain();
+              }
+            });
+            body.append(formField(`Valor a pagar (Restante: ${formatMoney(restante)})`, pInp, { required: true }), btnOk);
+          });
+        }
+      });
+
+      const btnDelDiv = el("button", {
+        type: "button",
+        class: "btn btn-danger btn-sm",
+        text: "Excluir",
+        onClick: async () => {
+          await supabase.from("dividas_admin").delete().eq("id", d.id);
+          await loadAllData();
+          renderMain();
+        }
+      });
+
+      listCard.append(
+        el("div", { class: `item-row ${d.status !== "PAGO" ? "alert-low" : ""}` }, [
+          el("div", { class: "item-top" }, [
+            el("div", {}, [
+              el("strong", { text: `${d.titulo} • ${formatMoney(tot)}` }),
+              el("div", {
+                class: "page-subtitle",
+                text: `Vencimento: ${formatDateBR(d.data_vencimento)} • Recorrência: ${d.recorrencia} • Pago: ${formatMoney(pago)} • Resta: ${formatMoney(restante)}`
+              })
+            ]),
+            el("div", { style: "display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;" }, [
+              el("span", { class: `badge ${badgeClass}`, text: statusLabel }),
+              d.status !== "PAGO" ? btnAbaterDiv : null,
+              btnDelDiv
+            ])
+          ])
+        ])
+      );
+    }
+  }
+
+  container.append(listCard);
+}
+
 function renderAdminFinanceiro(container) {
   const allMovs = getAllMoneyMovements();
 
@@ -2806,26 +4259,107 @@ function renderAdminFinanceiro(container) {
 
   const totalEntradas = entCartao + entPix + entDinheiro;
   const totalSaidas = saiCartao + saiPix + saiDinheiro;
+
+  // Saídas divididas por categoria
+  const saidaFuncionarios = allMovs
+    .filter((m) => m.tipo === "SAIDA" && m.categoriaSaida === "FUNCIONARIOS")
+    .reduce((acc, m) => acc + m.valor, 0);
+  const saidaFornecedores = allMovs
+    .filter((m) => m.tipo === "SAIDA" && m.categoriaSaida === "FORNECEDORES")
+    .reduce((acc, m) => acc + m.valor, 0);
+  const saidaMercado = allMovs
+    .filter((m) => m.tipo === "SAIDA" && m.categoriaSaida === "MERCADO")
+    .reduce((acc, m) => acc + m.valor, 0);
+
   const totalDividaForn = state.fornecedores
     .filter((f) => f.ativo !== false)
     .reduce((acc, f) => acc + Number(f.saldo_devedor || 0), 0);
 
+  const totalDividasGeraisAbertas = state.dividasAdmin
+    .filter((d) => d.status !== "PAGO")
+    .reduce((acc, d) => acc + Math.max(Number(d.valor_total || 0) - Number(d.valor_pago || 0), 0), 0);
+
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "💰 Financeiro, Fechamento de Caixa & Fornecedores" }),
-        el("p", { class: "page-subtitle", text: "Entradas e saídas em Dinheiro, Cartão e PIX e pagamento de fornecedores" })
+        el("h2", { class: "page-title", text: "💰 Financeiro, Caixa, Gráficos & Dívidas" }),
+        el("p", { class: "page-subtitle", text: "Filtre por data ou período para acompanhar entradas, saídas detalhadas e dívidas" })
       ])
     ])
   );
 
-  // Sub-abas de gerenciamento de dinheiro
+  // Filtro de Data ou Período Específico
+  const periodCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "📅 Filtrar por Data ou Período Específico" })
+  ]);
+  const fIniInp = el("input", {
+    type: "date",
+    value: state.filters.finDataIni,
+    onChange: (e) => {
+      state.filters.finDataIni = e.target.value;
+      renderMain();
+    }
+  });
+  const fFimInp = el("input", {
+    type: "date",
+    value: state.filters.finDataFim,
+    onChange: (e) => {
+      state.filters.finDataFim = e.target.value;
+      renderMain();
+    }
+  });
+  const btnHoje = el("button", {
+    type: "button",
+    class: "btn btn-outline btn-sm",
+    text: "Hoje",
+    onClick: () => {
+      const h = new Date().toISOString().slice(0, 10);
+      state.filters.finDataIni = h;
+      state.filters.finDataFim = h;
+      renderMain();
+    }
+  });
+  const btnMesAtual = el("button", {
+    type: "button",
+    class: "btn btn-outline btn-sm",
+    text: "Este Mês",
+    onClick: () => {
+      const now = new Date();
+      const ini = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
+      const fim = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().slice(0, 10);
+      state.filters.finDataIni = ini;
+      state.filters.finDataFim = fim;
+      renderMain();
+    }
+  });
+  const btnLimparPeriodo = el("button", {
+    type: "button",
+    class: "btn btn-outline btn-sm",
+    text: "Todo o Período",
+    onClick: () => {
+      state.filters.finDataIni = "";
+      state.filters.finDataFim = "";
+      renderMain();
+    }
+  });
+
+  periodCard.append(
+    el("div", { class: "grid-2" }, [
+      formField("Data Inicial", fIniInp),
+      formField("Data Final", fFimInp)
+    ]),
+    el("div", { style: "display:flex; gap:0.45rem; flex-wrap:wrap;" }, [btnHoje, btnMesAtual, btnLimparPeriodo])
+  );
+  container.append(periodCard);
+
+  // Sub-abas do financeiro
   const moneyTabs = [
-    { id: "resumo", label: "📊 Resumo Geral" },
+    { id: "resumo", label: "📊 Resumo & Gráficos" },
     { id: "caixa", label: "🧾 Fechamento de Caixa" },
     { id: "dinheiro", label: `💵 Dinheiro (${formatMoney(saldoDinheiro)})` },
     { id: "cartao", label: `💳 Cartão (${formatMoney(saldoCartao)})` },
-    { id: "pix", label: `⚡ PIX (${formatMoney(saldoPix)})` }
+    { id: "pix", label: `⚡ PIX (${formatMoney(saldoPix)})` },
+    { id: "dividas", label: `📌 Dívidas (${formatMoney(totalDividasGeraisAbertas)})` }
   ];
 
   const subNav = el("div", { style: "display:flex; gap:0.45rem; flex-wrap:wrap; margin-bottom:1rem;" });
@@ -2844,8 +4378,8 @@ function renderAdminFinanceiro(container) {
   }
   container.append(subNav);
 
-  // Formulário de Fechamento de Caixa (visível em Resumo e na aba Fechamento de Caixa)
-  if (state.financeSubTab === "caixa" || state.financeSubTab === "resumo") {
+  // Formulário de Fechamento de Caixa
+  if (state.financeSubTab === "caixa") {
     const hoje = new Date().toISOString().slice(0, 10);
     const caixaCard = el("div", { class: "card" }, [
       el("h3", { class: "card-title", text: "🧾 Fechamento de Caixa (Por Dia ou Período)" }),
@@ -2873,7 +4407,7 @@ function renderAdminFinanceiro(container) {
           return;
         }
 
-        const { error } = await supabase.from("fechamentos_caixa").insert({
+        const { error } = await safeDbInsert("fechamentos_caixa", {
           data_inicio: dtIni.value || hoje,
           data_fim: dtFim.value || dtIni.value || hoje,
           valor_dinheiro: vDin,
@@ -2900,42 +4434,52 @@ function renderAdminFinanceiro(container) {
 
     caixaCard.append(
       el("div", { class: "grid-2" }, [
-        el("div", { class: "form-group" }, [el("label", { text: "Data Inicial" }), dtIni]),
-        el("div", { class: "form-group" }, [el("label", { text: "Data Final" }), dtFim])
+        formField("Data Inicial", dtIni),
+        formField("Data Final", dtFim)
       ]),
       el("div", { class: "grid-3" }, [
-        el("div", { class: "form-group" }, [el("label", { text: "💵 Entrou em Dinheiro (R$)" }), inDinheiro]),
-        el("div", { class: "form-group" }, [el("label", { text: "💳 Entrou em Cartão (R$)" }), inCartao]),
-        el("div", { class: "form-group" }, [el("label", { text: "⚡ Entrou em PIX (R$)" }), inPix])
+        formField("💵 Entrou em Dinheiro (R$)", inDinheiro),
+        formField("💳 Entrou em Cartão (R$)", inCartao),
+        formField("⚡ Entrou em PIX (R$)", inPix)
       ]),
-      el("div", { class: "form-group" }, [el("label", { text: "Observação (opcional)" }), inObs]),
+      formField("Observação (opcional)", inObs),
       btnSalvarCaixa
     );
     container.append(caixaCard);
-  }
 
-  if (state.financeSubTab === "resumo") {
-    container.append(
-      el("div", { class: "stats-grid" }, [
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total Entradas (Caixa)" }), el("div", { class: "stat-value", style: "color:var(--success);", text: formatMoney(totalEntradas) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total Saídas" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalSaidas) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saldo Líquido" }), el("div", { class: "stat-value", text: formatMoney(totalEntradas - totalSaidas) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "A Pagar Fornecedores" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalDividaForn) })])
-      ]),
-      el("div", { class: "stats-grid" }, [
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "💵 Saldo Dinheiro" }), el("div", { class: "stat-value", text: formatMoney(saldoDinheiro) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "💳 Saldo Cartão" }), el("div", { class: "stat-value", text: formatMoney(saldoCartao) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "⚡ Saldo PIX" }), el("div", { class: "stat-value", text: formatMoney(saldoPix) })])
-      ])
-    );
-  } else if (state.financeSubTab === "caixa") {
+    // Gráfico de Barras Empilhadas para Fechamento de Caixa por meio
+    const canvasCaixa = el("canvas", { id: "chart-caixa-meios", style: "max-height:260px;" });
+    const chartCaixaCard = el("div", { class: "card" }, [
+      el("h3", { class: "card-title", text: "📊 Gráfico — Entradas por Meio de Pagamento" }),
+      canvasCaixa
+    ]);
+    container.append(chartCaixaCard);
+
+    if (typeof window.Chart === "function") {
+      state.charts.caixaMeios = new window.Chart(canvasCaixa.getContext("2d"), {
+        type: "bar",
+        data: {
+          labels: ["Dinheiro", "Cartão", "PIX"],
+          datasets: [
+            {
+              label: "Entradas (R$)",
+              data: [entDinheiro, entCartao, entPix],
+              backgroundColor: ["#16a34a", "#2563eb", "#f59e0b"]
+            }
+          ]
+        },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
+      });
+    }
+
     const histCaixaCard = el("div", { class: "card" }, [
       el("h3", { class: "card-title", text: "📅 Fechamentos de Caixa Registrados" })
     ]);
-    if (!state.fechamentosCaixa.length) {
-      histCaixaCard.append(el("p", { class: "page-subtitle", text: "Nenhum fechamento registrado ainda." }));
+    const fcFiltrados = state.fechamentosCaixa.filter((fc) => isDateInFilterRange(fc.data_fim || fc.data_inicio));
+    if (!fcFiltrados.length) {
+      histCaixaCard.append(el("p", { class: "page-subtitle", text: "Nenhum fechamento no período." }));
     } else {
-      for (const fc of state.fechamentosCaixa) {
+      for (const fc of fcFiltrados) {
         const totalDia = Number(fc.valor_dinheiro || 0) + Number(fc.valor_cartao || 0) + Number(fc.valor_pix || 0);
         const periodo = fc.data_inicio === fc.data_fim
           ? formatDateBR(fc.data_inicio)
@@ -2958,9 +4502,73 @@ function renderAdminFinanceiro(container) {
       }
     }
     container.append(histCaixaCard);
+  } else if (state.financeSubTab === "resumo") {
+    container.append(
+      el("div", { class: "stats-grid" }, [
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Quanto Entrou" }), el("div", { class: "stat-value", style: "color:var(--success);", text: formatMoney(totalEntradas) })]),
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total de Saídas" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalSaidas) })]),
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saldo Líquido" }), el("div", { class: "stat-value", text: formatMoney(totalEntradas - totalSaidas) })]),
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Quanto Está Devendo (Forn. + Dívidas)" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalDividaForn + totalDividasGeraisAbertas) })])
+      ]),
+      el("div", { class: "stats-grid" }, [
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saída: Pagamento Funcionários" }), el("div", { class: "stat-value", text: formatMoney(saidaFuncionarios) })]),
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saída: Pagamento Fornecedores" }), el("div", { class: "stat-value", text: formatMoney(saidaFornecedores) })]),
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saída: Compras de Mercado" }), el("div", { class: "stat-value", text: formatMoney(saidaMercado) })])
+      ])
+    );
+
+    // Gráficos do Resumo Geral:
+    // 1) Rosca (Doughnut) de Distribuição das Saídas
+    // 2) Barras Comparativas Entradas vs Saídas por Meio
+    const chartsGrid = el("div", { class: "grid-2" });
+    const canvasSaidas = el("canvas", { id: "chart-saidas-cat", style: "max-height:270px;" });
+    const canvasMeios = el("canvas", { id: "chart-meios-comp", style: "max-height:270px;" });
+
+    chartsGrid.append(
+      el("div", { class: "card" }, [
+        el("h3", { class: "card-title", text: "🍩 Divisão das Saídas" }),
+        canvasSaidas
+      ]),
+      el("div", { class: "card" }, [
+        el("h3", { class: "card-title", text: "📊 Entradas × Saídas por Meio" }),
+        canvasMeios
+      ])
+    );
+    container.append(chartsGrid);
+
+    if (typeof window.Chart === "function") {
+      state.charts.saidasCat = new window.Chart(canvasSaidas.getContext("2d"), {
+        type: "doughnut",
+        data: {
+          labels: ["Funcionários", "Fornecedores", "Compras Mercado"],
+          datasets: [
+            {
+              data: [saidaFuncionarios, saidaFornecedores, saidaMercado],
+              backgroundColor: ["#f59e0b", "#2563eb", "#dc2626"]
+            }
+          ]
+        },
+        options: { responsive: true, maintainAspectRatio: false }
+      });
+
+      state.charts.meiosComp = new window.Chart(canvasMeios.getContext("2d"), {
+        type: "bar",
+        data: {
+          labels: ["Dinheiro", "Cartão", "PIX"],
+          datasets: [
+            { label: "Entradas", data: [entDinheiro, entCartao, entPix], backgroundColor: "#16a34a" },
+            { label: "Saídas", data: [saiDinheiro, saiCartao, saiPix], backgroundColor: "#dc2626" }
+          ]
+        },
+        options: { responsive: true, maintainAspectRatio: false }
+      });
+    }
   } else if (state.financeSubTab === "cartao") {
     renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldoCartao);
+  } else if (state.financeSubTab === "dividas") {
+    renderAdminDividasSection(container);
   } else {
+    // Dinheiro ou PIX com gráfico de linha/barra de evolução
     const filteredMovs = allMovs.filter((m) => m.metodo === state.financeSubTab);
     const tabNames = { pix: "PIX", dinheiro: "Dinheiro" };
     const ent = sumBy(state.financeSubTab, "ENTRADA");
@@ -2974,12 +4582,36 @@ function renderAdminFinanceiro(container) {
       ])
     );
 
+    const canvasMethod = el("canvas", { id: "chart-method-detail", style: "max-height:250px;" });
+    container.append(
+      el("div", { class: "card" }, [
+        el("h3", { class: "card-title", text: `📈 Gráfico — ${tabNames[state.financeSubTab]} (Entradas, Saídas e Saldo)` }),
+        canvasMethod
+      ])
+    );
+
+    if (typeof window.Chart === "function") {
+      state.charts.methodDetail = new window.Chart(canvasMethod.getContext("2d"), {
+        type: "bar",
+        data: {
+          labels: ["Entradas", "Saídas", "Saldo"],
+          datasets: [
+            {
+              data: [ent, sai, ent - sai],
+              backgroundColor: ["#16a34a", "#dc2626", "#2563eb"]
+            }
+          ]
+        },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
+      });
+    }
+
     const movCard = el("div", { class: "card" }, [
       el("h3", { class: "card-title", text: `Extrato em ${tabNames[state.financeSubTab]}` })
     ]);
 
     if (!filteredMovs.length) {
-      movCard.append(el("p", { class: "page-subtitle", text: `Nenhum lançamento em ${tabNames[state.financeSubTab]} até o momento.` }));
+      movCard.append(el("p", { class: "page-subtitle", text: `Nenhum lançamento em ${tabNames[state.financeSubTab]} no período.` }));
     } else {
       for (const mv of filteredMovs) {
         const isIn = mv.tipo === "ENTRADA";
@@ -3001,50 +4633,144 @@ function renderAdminFinanceiro(container) {
     }
     container.append(movCard);
   }
-
-  // Pagar Fornecedor diretamente na aba Financeiro
-  const fornCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "🏭 Pagar Fornecedor / Saldo Devedor" })
-  ]);
-
-  const ativosForn = state.fornecedores.filter((f) => f.ativo !== false);
-  if (!ativosForn.length) {
-    fornCard.append(el("p", { class: "page-subtitle", text: "Nenhum fornecedor cadastrado." }));
-  } else {
-    for (const f of ativosForn) {
-      const saldo = Number(f.saldo_devedor || 0);
-      const rawFone = getFornecedorPhone(f);
-      fornCard.append(
-        el("div", { class: "item-row" }, [
-          el("div", { class: "item-top" }, [
-            el("div", {}, [
-              el("strong", { text: f.nome }),
-              el("div", { class: "page-subtitle", text: `WhatsApp: ${rawFone ? `+${normalizePhoneBR(rawFone)}` : "Não informado"}` })
-            ]),
-            el("div", { style: "display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;" }, [
-              el("span", {
-                class: `badge ${saldo > 0 ? "badge-danger" : "badge-success"}`,
-                text: `Deve: ${formatMoney(saldo)}`
-              }),
-              el("button", {
-                type: "button",
-                class: "btn btn-success btn-sm",
-                text: "Pagar Fornecedor",
-                onClick: () => abrirModalPagamentoFornecedor(f)
-              })
-            ])
-          ])
-        ])
-      );
-    }
-  }
-  container.append(fornCard);
 }
 
-function renderAdminCadastros(container) {
-  container.append(el("h2", { class: "page-title", style: "margin-bottom:0.85rem;", text: "Configurações e Cadastros" }));
+// ==================== ABA ADMIN: CONFIG (TEMA + MINHA CONTA + CADASTRAR FUNCIONÁRIOS + PRAZO) ====================
+function renderAdminConfig(container) {
+  const currentTheme = localStorage.getItem(THEME_KEY) || "system";
 
-  const diasCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "Prazo de Alerta de Conferência Desatualizada (!)" })]);
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "⚙️ Configurações, Equipe e Conta" }),
+        el("p", { class: "page-subtitle", text: "Tema, cadastro de funcionários/equipe, regras de pagamento e prazos" })
+      ]),
+      el("button", {
+        type: "button",
+        class: "btn btn-outline btn-sm",
+        text: "👤 Alterar Minha Conta / Senha",
+        onClick: () => {
+          state.activeTab = "minha_conta";
+          renderNav();
+          renderMain();
+        }
+      })
+    ])
+  );
+
+  // 1. Modo Escuro / Claro / Sistema
+  const themeCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "🎨 Aparência (Modo Claro / Escuro / Sistema)" })
+  ]);
+  const themeSel = el("select", {}, [
+    el("option", { value: "system", text: "Automático (Adaptar ao sistema do dispositivo)", selected: currentTheme === "system" }),
+    el("option", { value: "light", text: "Modo Claro", selected: currentTheme === "light" }),
+    el("option", { value: "dark", text: "Modo Escuro", selected: currentTheme === "dark" })
+  ]);
+  themeSel.addEventListener("change", (e) => {
+    applyTheme(e.target.value);
+    showToast("Tema atualizado!", "success");
+  });
+  themeCard.append(formField("Modo de Exibição", themeSel));
+  container.append(themeCard);
+
+  // 2. Cadastrar Funcionários / Equipe (movido para Config conforme solicitado)
+  const cadCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "➕ Cadastrar Funcionário / Membro da Equipe" })
+  ]);
+  const nomeInp = el("input", { type: "text", placeholder: "Nome completo ou apelido" });
+  const userInp = el("input", { type: "text", placeholder: "Usuário de login (ex: joao, salao)" });
+  const passInp = el("input", { type: "password", placeholder: "Senha do Usuário (mín. 6 caracteres)", autocomplete: "new-password" });
+  const roleSel = el("select", {}, [
+    el("option", { value: "funcionario", text: "Funcionário" }),
+    el("option", { value: "comprador", text: "Comprador" }),
+    el("option", { value: "admin", text: "Administrador" })
+  ]);
+  const wppInp = el("input", { type: "tel", placeholder: "WhatsApp (ex: 73999999999)" });
+
+  const formaPgtoSalSel = el("select", {}, [
+    el("option", { value: "SALARIO_MINIMO", text: "Salário Mínimo" }),
+    el("option", { value: "QUINZENAL", text: "Quinzenal" }),
+    el("option", { value: "DIARIA", text: "Diária" }),
+    el("option", { value: "MENSAL_FIXO", text: "Mensal Fixo" })
+  ]);
+  const valorBaseInp = createMoneyInput({ placeholder: "0,00" });
+  const recFuncFields = buildRecorrenciaFields("func-new", { recorrencia_pagamento: "MENSAL_DIA", dia_pagamento: 6 });
+
+  const btnCriarUser = el("button", {
+    type: "button",
+    class: "btn btn-primary btn-block",
+    text: "Criar Usuário da Equipe",
+    onClick: async () => {
+      const loginClean = userInp.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
+      const pass = passInp.value;
+      if (!nomeInp.value.trim() || !loginClean || pass.length < 6) {
+        showToast("Preencha nome, usuário e senha (mín. 6 caracteres).", "error");
+        return;
+      }
+
+      const email = `${loginClean}${INTERNAL_EMAIL_DOMAIN}`;
+      const { data: authData, error: authErr } = await adminProvisionClient.auth.signUp({
+        email,
+        password: pass
+      });
+
+      if (authErr || !authData?.user?.id) {
+        showToast(`Erro ao criar acesso: ${authErr?.message || "falha no auth"}`, "error");
+        return;
+      }
+
+      const phone = normalizePhoneBR(wppInp.value);
+      const recData = recFuncFields.getValues();
+      const { error: profErr } = await safeDbInsert("usuarios", {
+        id: authData.user.id,
+        username: loginClean,
+        nome_completo: nomeInp.value.trim(),
+        perfil: roleSel.value,
+        telefone_wpp: phone || null,
+        forma_pagamento_salario: formaPgtoSalSel.value,
+        valor_base_pagamento: parseMoneyInput(valorBaseInp.value),
+        ...recData,
+        ativo: true
+      });
+
+      if (profErr) {
+        showToast(`Usuário criado no Auth, mas houve erro no perfil: ${profErr.message}`, "error");
+        return;
+      }
+
+      nomeInp.value = "";
+      userInp.value = "";
+      passInp.value = "";
+      wppInp.value = "";
+      valorBaseInp.value = "";
+      showToast(`Usuário "${loginClean}" cadastrado!`, "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
+
+  cadCard.append(
+    el("div", { class: "grid-3" }, [
+      formField("Nome", nomeInp, { required: true }),
+      formField("Usuário de Login", userInp, { required: true }),
+      formField("Senha do Usuário", passInp, { required: true })
+    ]),
+    el("div", { class: "grid-3" }, [
+      formField("Perfil", roleSel),
+      formField("Telefone WhatsApp", wppInp),
+      formField("Forma de Pagamento", formaPgtoSalSel)
+    ]),
+    formField("Valor Base do Pagamento (R$)", valorBaseInp),
+    recFuncFields.wrapper,
+    btnCriarUser
+  );
+  container.append(cadCard);
+
+  // 3. Prazo de Alerta de Conferência Desatualizada (sem "(!)")
+  const diasCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "Prazo de Alerta de Conferência Desatualizada" })
+  ]);
   const diasInp = el("input", { type: "number", min: "1", max: "90", value: String(state.staleDays), style: "max-width:140px;" });
   const btnDias = el("button", {
     type: "button",
@@ -3057,9 +4783,8 @@ function renderAdminCadastros(container) {
     }
   });
   diasCard.append(
-    el("div", { style: "display:flex; gap:0.6rem; align-items:center;" }, [
-      el("span", { class: "page-subtitle", text: "Marcar como desatualizado após (dias):" }),
-      diasInp,
+    el("div", { style: "display:flex; gap:0.6rem; align-items:flex-end; flex-wrap:wrap;" }, [
+      formField("Marcar como desatualizado após (dias)", diasInp),
       btnDias
     ])
   );
@@ -3068,6 +4793,8 @@ function renderAdminCadastros(container) {
 
 // ==================== INICIALIZAÇÃO ====================
 async function init() {
+  injectMinimalThemeStyles();
+  applyTheme();
   registerSW();
   const { data } = await supabase.auth.getSession();
   if (data?.session) {
