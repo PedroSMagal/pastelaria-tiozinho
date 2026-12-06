@@ -16,6 +16,8 @@ const state = {
   session: null,
   profile: null,
   activeTab: "inicio",
+  adminMarketMode: "low",
+  financeSubTab: "resumo", // resumo | cartao | pix | dinheiro
   staleDays: 7,
   produtos: [],
   fornecedores: [],
@@ -268,6 +270,14 @@ function isOverOneDay(pedido) {
   return (Date.now() - new Date(ref).getTime()) >= 24 * 60 * 60 * 1000;
 }
 
+function classifyMethod(rawMethod) {
+  const m = String(rawMethod || "").toLowerCase();
+  if (m.includes("pix")) return "pix";
+  if (m.includes("dinheiro") || m.includes("espécie") || m.includes("especie")) return "dinheiro";
+  if (m.includes("cart") || m.includes("crédito") || m.includes("credito") || m.includes("débito") || m.includes("debito")) return "cartao";
+  return "pix";
+}
+
 function buildFilterBar(container, { showSort = true, defaultSort = "desatualizado" } = {}) {
   const bar = el("div", { class: "filter-bar" });
 
@@ -426,7 +436,7 @@ $("#login-form")?.addEventListener("submit", async (e) => {
   btn.textContent = "Entrar no Sistema";
 
   if (error || !data?.session) {
-    showToast("Usuário ou chave de acesso inválidos.", "error");
+    showToast("Usuário ou senha inválidos.", "error");
     return;
   }
 
@@ -517,7 +527,7 @@ function getTabsForRole() {
     ];
   }
 
-  // Administrador (inclui Compras Mercado e Produtos com exclusão)
+  // Administrador
   const overdueCount = getPendingDeliveries().filter(isOverOneDay).length;
   const lowCount = state.produtos.filter((p) => p.ativo !== false && isLowStock(p)).length;
   return [
@@ -591,7 +601,7 @@ function renderMain() {
   renderAdminHub(container);
 }
 
-// ==================== AÇÕES DE ESTOQUE & CONFERÊNCIA ====================
+// ==================== AÇÕES DE ESTOQUE, CONFERÊNCIA & EXCLUSÃO ====================
 async function salvarConferenciaProduto(produto, novaQtd) {
   const qtdNum = Number(novaQtd);
   if (Number.isNaN(qtdNum) || qtdNum < 0) {
@@ -661,7 +671,6 @@ async function excluirProduto(produto) {
   const { error } = await supabase.from("produtos").delete().eq("id", produto.id);
 
   if (error) {
-    // Se já houver conferências/compras vinculadas por chave estrangeira, faz desativação lógica
     if (error.code === "23503") {
       const { error: softErr } = await supabase
         .from("produtos")
@@ -906,7 +915,6 @@ function renderFuncMensagens(container) {
 
   container.append(el("h2", { class: "page-title", style: "margin-bottom:0.85rem;", text: "Mensagens, Avisos e Escala de Folgas" }));
 
-  // Escala de folgas do funcionário
   const folgaCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "📅 Minhas Folgas Programadas" })
   ]);
@@ -924,7 +932,6 @@ function renderFuncMensagens(container) {
   }
   container.append(folgaCard);
 
-  // Mensagens específicas e avisos
   const msgCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "💬 Mensagens e Avisos do Administrador" })
   ]);
@@ -1251,7 +1258,6 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
 
   const items = getFilteredProdutos({ onlyLow });
 
-  // Card de Local da Compra + Filtros (Nome, Pesquisa, Frequência)
   const localCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "📍 Local da Compra" })
   ]);
@@ -1310,7 +1316,6 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
   );
   container.append(localCard);
 
-  // Lista de itens
   if (!items.length) {
     container.append(el("div", { class: "card", text: "Nenhum produto nesta lista no momento." }));
   } else {
@@ -1379,7 +1384,6 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
     }
   }
 
-  // Finalização e Pagamento
   const finCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "💳 Finalizar Compra e Pagamento" })]);
   const totalInput = el("input", { type: "number", step: "0.01", min: "0", placeholder: "0.00" });
   const pgtoSelect = el("select", {}, [
@@ -1387,6 +1391,7 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
     ...state.formasPagamento.map((fp) => el("option", { value: fp.nome, text: fp.nome })),
     el("option", { value: "PIX", text: "PIX" }),
     el("option", { value: "Dinheiro", text: "Dinheiro" }),
+    el("option", { value: "Cartão", text: "Cartão" }),
     el("option", { value: "Cartão de Crédito", text: "Cartão de Crédito" }),
     el("option", { value: "Cartão de Débito", text: "Cartão de Débito" })
   ]);
@@ -1489,7 +1494,6 @@ function renderAdminComprasMercado(container) {
   const mode = state.adminMarketMode || "low";
   renderCompradorLista(container, { onlyLow: mode === "low", showAdminSubtabs: true });
 
-  // Histórico recente de compras em mercado
   const userMap = Object.fromEntries(state.usuarios.map((u) => [u.id, u]));
   const histCard = el("div", { class: "card", style: "margin-top:1rem;" }, [
     el("h3", { class: "card-title", text: "🧾 Últimas Compras Realizadas em Mercado" })
@@ -1629,12 +1633,62 @@ function formatWhatsAppOrderMessage(fornecedor, itens) {
   return lines.join("\n");
 }
 
+function abrirModalPagamentoFornecedor(fornecedor) {
+  openModal(`Pagar / Abater — ${fornecedor.nome}`, (body) => {
+    const valInput = el("input", {
+      type: "number",
+      step: "0.01",
+      min: "0.01",
+      value: String(fornecedor.saldo_devedor || "")
+    });
+    const metodoSelect = el("select", {}, [
+      el("option", { value: "PIX", text: "PIX" }),
+      el("option", { value: "Cartão", text: "Cartão" }),
+      el("option", { value: "Dinheiro", text: "Dinheiro" })
+    ]);
+    const obsInput = el("input", { type: "text", placeholder: "Ex: Pix parcial / Acerto semanal" });
+
+    const btnConfirm = el("button", {
+      type: "button",
+      class: "btn btn-success btn-block",
+      text: "Confirmar Pagamento",
+      onClick: async () => {
+        const pago = Number(valInput.value || 0);
+        if (pago <= 0) {
+          showToast("Informe um valor maior que zero.", "error");
+          return;
+        }
+        const novoSaldo = Math.max(Number(fornecedor.saldo_devedor || 0) - pago, 0);
+        await supabase.from("fornecedores").update({ saldo_devedor: novoSaldo }).eq("id", fornecedor.id);
+        await supabase.from("pagamentos_fornecedores").insert({
+          fornecedor_id: fornecedor.id,
+          valor: pago,
+          forma_pagamento: metodoSelect.value,
+          observacao: obsInput.value.trim() || null,
+          registrado_por: state.profile.id
+        });
+        closeModal();
+        showToast("Pagamento a fornecedor registrado!", "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    body.append(
+      el("div", { class: "form-group" }, [el("label", { text: "Valor Pago (R$)" }), valInput]),
+      el("div", { class: "form-group" }, [el("label", { text: "Forma de Pagamento" }), metodoSelect]),
+      el("div", { class: "form-group" }, [el("label", { text: "Observação" }), obsInput]),
+      btnConfirm
+    );
+  });
+}
+
 function renderAdminFornecedores(container) {
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "Fornecedores, Pedidos e Contas a Pagar" }),
-        el("p", { class: "page-subtitle", text: "Código 55 automático • Mensagem em negrito • Controle de dívida por fornecedor" })
+        el("h2", { class: "page-title", text: "Fornecedores e Pedidos" }),
+        el("p", { class: "page-subtitle", text: "Cadastro de fornecedores, pedidos em negrito no WhatsApp e recebimentos" })
       ])
     ])
   );
@@ -1642,7 +1696,7 @@ function renderAdminFornecedores(container) {
   // Cadastro de Fornecedor
   const addCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Novo Fornecedor" })]);
   const nomeInput = el("input", { type: "text", placeholder: "Nome do fornecedor" });
-  const telInput = el("input", { type: "tel", placeholder: "Ex: 73999999999 (adiciona 55 automaticamente)" });
+  const telInput = el("input", { type: "tel", placeholder: "Ex: 73999999999" });
   const msgInput = el("input", { type: "text", placeholder: "Observação padrão (opcional)" });
 
   const btnSaveForn = el("button", {
@@ -1746,48 +1800,6 @@ function renderAdminFornecedores(container) {
       }
     });
 
-    const btnAbaterDivida = el("button", {
-      type: "button",
-      class: "btn btn-outline btn-sm",
-      text: "Registrar Pagamento / Abater",
-      onClick: () => {
-        openModal(`Pagar / Abater — ${f.nome}`, (body) => {
-          const valInput = el("input", { type: "number", step: "0.01", min: "0.01", value: String(f.saldo_devedor || "") });
-          const obsInput = el("input", { type: "text", placeholder: "Ex: Pix parcial / Acerto semanal" });
-
-          const btnConfirm = el("button", {
-            type: "button",
-            class: "btn btn-success btn-block",
-            text: "Confirmar Pagamento",
-            onClick: async () => {
-              const pago = Number(valInput.value || 0);
-              if (pago <= 0) {
-                showToast("Informe um valor maior que zero.", "error");
-                return;
-              }
-              const novoSaldo = Math.max(Number(f.saldo_devedor || 0) - pago, 0);
-              await supabase.from("fornecedores").update({ saldo_devedor: novoSaldo }).eq("id", f.id);
-              await supabase.from("pagamentos_fornecedores").insert({
-                fornecedor_id: f.id,
-                valor: pago,
-                observacao: obsInput.value.trim() || null,
-                registrado_por: state.profile.id
-              });
-              closeModal();
-              showToast("Pagamento registrado!", "success");
-              await loadAllData();
-              renderMain();
-            }
-          });
-          body.append(
-            el("div", { class: "form-group" }, [el("label", { text: "Valor Pago (R$)" }), valInput]),
-            el("div", { class: "form-group" }, [el("label", { text: "Observação" }), obsInput]),
-            btnConfirm
-          );
-        });
-      }
-    });
-
     card.append(
       el("div", { class: "item-top", style: "margin-bottom:0.65rem;" }, [
         el("div", {}, [
@@ -1796,7 +1808,6 @@ function renderAdminFornecedores(container) {
         ]),
         el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
           debtBadge,
-          btnAbaterDivida,
           btnDelete
         ])
       ])
@@ -1885,7 +1896,6 @@ function renderAdminFornecedores(container) {
     container.append(card);
   }
 
-  // Seção de recebimentos pendentes também acessível aqui
   renderRecebimentos(container);
 }
 
@@ -1905,13 +1915,13 @@ function renderAdminEquipe(container) {
   const cadCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Cadastrar Membro da Equipe" })]);
   const nomeInp = el("input", { type: "text", placeholder: "Nome completo ou apelido" });
   const userInp = el("input", { type: "text", placeholder: "Usuário de login (ex: joao, salao)" });
-  const passInp = el("input", { type: "password", placeholder: "Chave de acesso", autocomplete: "new-password" });
+  const passInp = el("input", { type: "password", placeholder: "Senha do Usuário", autocomplete: "new-password" });
   const roleSel = el("select", {}, [
     el("option", { value: "funcionario", text: "Funcionário" }),
     el("option", { value: "comprador", text: "Comprador" }),
     el("option", { value: "admin", text: "Administrador" })
   ]);
-  const wppInp = el("input", { type: "tel", placeholder: "WhatsApp (ex: 73999999999 — 55 automático)" });
+  const wppInp = el("input", { type: "tel", placeholder: "WhatsApp (ex: 73999999999)" });
 
   const btnCriarUser = el("button", {
     type: "button",
@@ -1921,7 +1931,7 @@ function renderAdminEquipe(container) {
       const loginClean = userInp.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
       const pass = passInp.value;
       if (!nomeInp.value.trim() || !loginClean || pass.length < 6) {
-        showToast("Preencha nome, usuário e chave de acesso (mín. 6 caracteres).", "error");
+        showToast("Preencha nome, usuário e senha do usuário (mín. 6 caracteres).", "error");
         return;
       }
 
@@ -1965,7 +1975,7 @@ function renderAdminEquipe(container) {
     el("div", { class: "grid-3" }, [
       el("div", { class: "form-group" }, [el("label", { text: "Nome" }), nomeInp]),
       el("div", { class: "form-group" }, [el("label", { text: "Usuário" }), userInp]),
-      el("div", { class: "form-group" }, [el("label", { text: "Chave de Acesso" }), passInp]),
+      el("div", { class: "form-group" }, [el("label", { text: "Senha do Usuário" }), passInp]),
       el("div", { class: "form-group" }, [el("label", { text: "Perfil" }), roleSel]),
       el("div", { class: "form-group" }, [el("label", { text: "Telefone WhatsApp" }), wppInp])
     ]),
@@ -1976,7 +1986,6 @@ function renderAdminEquipe(container) {
   // 2. Enviar Mensagem / Aviso + Escala de Folgas + Pagamentos
   const gridActions = el("div", { class: "grid-2" });
 
-  // Card Mensagem / Aviso
   const msgCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "💬 Enviar Mensagem / Aviso" })]);
   const destSel = el("select", {}, [
     el("option", { value: "", text: "📢 Aviso Geral (Todos)" }),
@@ -2035,7 +2044,6 @@ function renderAdminEquipe(container) {
     el("div", { style: "display:flex; gap:0.5rem; flex-wrap:wrap;" }, [btnSendApp, btnSendWpp])
   );
 
-  // Card Escala de Folga & Pagamento
   const extraCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "📅 Folgas & Pagamentos da Equipe" })]);
   const funcSel = el("select", {}, [
     el("option", { value: "", text: "Selecione o funcionário..." }),
@@ -2078,6 +2086,11 @@ function renderAdminEquipe(container) {
     el("option", { value: "VALE", text: "Vale / Adiantamento" }),
     el("option", { value: "BONUS", text: "Bônus" })
   ]);
+  const pagMetodo = el("select", {}, [
+    el("option", { value: "PIX", text: "PIX" }),
+    el("option", { value: "Cartão", text: "Cartão" }),
+    el("option", { value: "Dinheiro", text: "Dinheiro" })
+  ]);
   const btnPag = el("button", {
     type: "button",
     class: "btn btn-success btn-sm",
@@ -2090,6 +2103,7 @@ function renderAdminEquipe(container) {
       const { error } = await supabase.from("pagamentos_funcionarios").insert({
         usuario_id: funcSel.value,
         tipo_pagamento: pagTipo.value,
+        forma_pagamento: pagMetodo.value,
         valor: Number(pagValor.value),
         status: "PAGO",
         registrado_por: state.profile.id
@@ -2113,8 +2127,9 @@ function renderAdminEquipe(container) {
     ]),
     el("div", { class: "form-group" }, [btnFolga]),
     el("hr", { style: "border:none; border-top:1px solid var(--border); margin:0.75rem 0;" }),
-    el("div", { class: "grid-2" }, [
+    el("div", { class: "grid-3" }, [
       el("div", { class: "form-group" }, [el("label", { text: "Tipo" }), pagTipo]),
+      el("div", { class: "form-group" }, [el("label", { text: "Meio" }), pagMetodo]),
       el("div", { class: "form-group" }, [el("label", { text: "Valor (R$)" }), pagValor])
     ]),
     btnPag
@@ -2123,7 +2138,6 @@ function renderAdminEquipe(container) {
   gridActions.append(msgCard, extraCard);
   container.append(gridActions);
 
-  // Resumo de Equipe e Pagamentos Recentes
   const userMap = Object.fromEntries(state.usuarios.map((u) => [u.id, u]));
   const listCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "Pagamentos Registrados" })]);
   if (!state.pagamentosFunc.length) {
@@ -2137,7 +2151,7 @@ function renderAdminEquipe(container) {
             el("strong", { text: `${nomeFunc} — ${pg.tipo_pagamento}` }),
             el("span", { class: "badge badge-success", text: formatMoney(pg.valor) })
           ]),
-          el("div", { class: "page-subtitle", text: `Data: ${formatDateBR(pg.data_pagamento)}` })
+          el("div", { class: "page-subtitle", text: `Data: ${formatDateBR(pg.data_pagamento)} • ${pg.forma_pagamento || "PIX"}` })
         ])
       );
     }
@@ -2242,36 +2256,169 @@ function renderAdminProdutos(container) {
   }
 }
 
+function getAllMoneyMovements() {
+  const fornMap = Object.fromEntries(state.fornecedores.map((f) => [f.id, f]));
+  const userMap = Object.fromEntries(state.usuarios.map((u) => [u.id, u]));
+  const items = [];
+
+  for (const c of state.compras) {
+    items.push({
+      id: `comp-${c.id}`,
+      origem: "Compra em Mercado",
+      descricao: `${c.local_compra_nome || "Mercado"} • Por ${getUserDisplayName(userMap[c.comprador_id], "Equipe")}`,
+      valor: Number(c.valor_total || 0),
+      metodo: classifyMethod(c.forma_pagamento),
+      metodoLabel: c.forma_pagamento || "PIX",
+      data: c.criado_em
+    });
+  }
+
+  for (const pf of state.pagamentosForn) {
+    items.push({
+      id: `pforn-${pf.id}`,
+      origem: "Pagamento a Fornecedor",
+      descricao: `${fornMap[pf.fornecedor_id]?.nome || "Fornecedor"}${pf.observacao ? ` • ${pf.observacao}` : ""}`,
+      valor: Number(pf.valor || 0),
+      metodo: classifyMethod(pf.forma_pagamento),
+      metodoLabel: pf.forma_pagamento || "PIX",
+      data: pf.data_pagamento || pf.criado_em
+    });
+  }
+
+  for (const pe of state.pagamentosFunc) {
+    items.push({
+      id: `pfunc-${pe.id}`,
+      origem: `Equipe (${pe.tipo_pagamento || "Pagamento"})`,
+      descricao: getUserDisplayName(userMap[pe.usuario_id], "Funcionário"),
+      valor: Number(pe.valor || 0),
+      metodo: classifyMethod(pe.forma_pagamento),
+      metodoLabel: pe.forma_pagamento || "PIX",
+      data: pe.data_pagamento || pe.criado_em
+    });
+  }
+
+  items.sort((a, b) => new Date(b.data || 0).getTime() - new Date(a.data || 0).getTime());
+  return items;
+}
+
 function renderAdminFinanceiro(container) {
+  const allMovs = getAllMoneyMovements();
+  const totalCartao = allMovs.filter((m) => m.metodo === "cartao").reduce((acc, m) => acc + m.valor, 0);
+  const totalPix = allMovs.filter((m) => m.metodo === "pix").reduce((acc, m) => acc + m.valor, 0);
+  const totalDinheiro = allMovs.filter((m) => m.metodo === "dinheiro").reduce((acc, m) => acc + m.valor, 0);
+
   const totalCompras = state.compras.reduce((acc, c) => acc + Number(c.valor_total || 0), 0);
   const totalFunc = state.pagamentosFunc.reduce((acc, p) => acc + Number(p.valor || 0), 0);
   const totalFornPago = state.pagamentosForn.reduce((acc, p) => acc + Number(p.valor || 0), 0);
   const totalDividaForn = state.fornecedores.reduce((acc, f) => acc + Number(f.saldo_devedor || 0), 0);
 
   container.append(
-    el("h2", { class: "page-title", style: "margin-bottom:0.85rem;", text: "Financeiro & Consumo" }),
-    el("div", { class: "stats-grid" }, [
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Compras (Mercado)" }), el("div", { class: "stat-value", text: formatMoney(totalCompras) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Pagamentos Equipe" }), el("div", { class: "stat-value", text: formatMoney(totalFunc) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Pagos a Fornecedores" }), el("div", { class: "stat-value", text: formatMoney(totalFornPago) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saldo Devedor Forn." }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalDividaForn) })])
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "Financeiro, Dinheiro & Fornecedores" }),
+        el("p", { class: "page-subtitle", text: "Gerenciamento por Cartão, PIX e Dinheiro e pagamento de fornecedores" })
+      ])
     ])
   );
 
-  // Resumo de saldo devedor por fornecedor
-  const fornCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "Quanto Deve para Cada Fornecedor" })]);
-  for (const f of state.fornecedores) {
-    fornCard.append(
-      el("div", { class: "item-row" }, [
-        el("div", { class: "item-top" }, [
-          el("strong", { text: f.nome }),
-          el("span", {
-            class: `badge ${Number(f.saldo_devedor || 0) > 0 ? "badge-danger" : "badge-success"}`,
-            text: formatMoney(f.saldo_devedor || 0)
-          })
-        ])
+  // Abas de gerenciamento de dinheiro (Resumo, Cartão, PIX, Dinheiro)
+  const moneyTabs = [
+    { id: "resumo", label: "📊 Resumo Geral" },
+    { id: "cartao", label: `💳 Cartão (${formatMoney(totalCartao)})` },
+    { id: "pix", label: `⚡ PIX (${formatMoney(totalPix)})` },
+    { id: "dinheiro", label: `💵 Dinheiro (${formatMoney(totalDinheiro)})` }
+  ];
+
+  const subNav = el("div", { style: "display:flex; gap:0.45rem; flex-wrap:wrap; margin-bottom:1rem;" });
+  for (const mt of moneyTabs) {
+    subNav.append(
+      el("button", {
+        type: "button",
+        class: `btn btn-sm ${state.financeSubTab === mt.id ? "btn-primary" : "btn-outline"}`,
+        text: mt.label,
+        onClick: () => {
+          state.financeSubTab = mt.id;
+          renderMain();
+        }
+      })
+    );
+  }
+  container.append(subNav);
+
+  if (state.financeSubTab === "resumo") {
+    container.append(
+      el("div", { class: "stats-grid" }, [
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total Cartão" }), el("div", { class: "stat-value", text: formatMoney(totalCartao) })]),
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total PIX" }), el("div", { class: "stat-value", text: formatMoney(totalPix) })]),
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total Dinheiro" }), el("div", { class: "stat-value", text: formatMoney(totalDinheiro) })]),
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saldo Devedor Forn." }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalDividaForn) })])
+      ]),
+      el("div", { class: "stats-grid" }, [
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Compras (Mercado)" }), el("div", { class: "stat-value", text: formatMoney(totalCompras) })]),
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Pagamentos Equipe" }), el("div", { class: "stat-value", text: formatMoney(totalFunc) })]),
+        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Pagos a Fornecedores" }), el("div", { class: "stat-value", text: formatMoney(totalFornPago) })])
       ])
     );
+  } else {
+    const filteredMovs = allMovs.filter((m) => m.metodo === state.financeSubTab);
+    const tabNames = { cartao: "Cartão", pix: "PIX", dinheiro: "Dinheiro" };
+    const movCard = el("div", { class: "card" }, [
+      el("h3", { class: "card-title", text: `Movimentações em ${tabNames[state.financeSubTab]}` })
+    ]);
+
+    if (!filteredMovs.length) {
+      movCard.append(el("p", { class: "page-subtitle", text: `Nenhum lançamento em ${tabNames[state.financeSubTab]} até o momento.` }));
+    } else {
+      for (const mv of filteredMovs) {
+        movCard.append(
+          el("div", { class: "item-row" }, [
+            el("div", { class: "item-top" }, [
+              el("div", {}, [
+                el("strong", { text: mv.origem }),
+                el("div", { class: "page-subtitle", text: `${mv.descricao} • ${formatDateTime(mv.data)}` })
+              ]),
+              el("span", { class: "badge badge-info", text: formatMoney(mv.valor) })
+            ])
+          ])
+        );
+      }
+    }
+    container.append(movCard);
+  }
+
+  // Pagar Fornecedor na aba de Financeiro
+  const fornCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "🏭 Pagar Fornecedor / Saldo Devedor" })
+  ]);
+
+  if (!state.fornecedores.length) {
+    fornCard.append(el("p", { class: "page-subtitle", text: "Nenhum fornecedor cadastrado." }));
+  } else {
+    for (const f of state.fornecedores) {
+      const saldo = Number(f.saldo_devedor || 0);
+      fornCard.append(
+        el("div", { class: "item-row" }, [
+          el("div", { class: "item-top" }, [
+            el("div", {}, [
+              el("strong", { text: f.nome }),
+              el("div", { class: "page-subtitle", text: `WhatsApp: +${normalizePhoneBR(f.telefone) || "Não informado"}` })
+            ]),
+            el("div", { style: "display:flex; gap:0.45rem; align-items:center; flex-wrap:wrap;" }, [
+              el("span", {
+                class: `badge ${saldo > 0 ? "badge-danger" : "badge-success"}`,
+                text: `Deve: ${formatMoney(saldo)}`
+              }),
+              el("button", {
+                type: "button",
+                class: "btn btn-success btn-sm",
+                text: "Pagar Fornecedor",
+                onClick: () => abrirModalPagamentoFornecedor(f)
+              })
+            ])
+          ])
+        ])
+      );
+    }
   }
   container.append(fornCard);
 }
