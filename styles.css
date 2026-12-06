@@ -712,3 +712,73 @@ button:focus-visible {
     font-size: 0.88rem;
   }
 }
+
+/* Admin Collapsible Accordions */
+.admin-accordion {
+  padding: 0;
+  overflow: hidden;
+}
+
+.admin-accordion-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 0.95rem 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  user-select: none;
+  transition: background-color 0.15s ease;
+}
+
+.admin-accordion-summary::-webkit-details-marker {
+  display: none;
+}
+
+.admin-accordion-summary:hover {
+  background: var(--surface-muted);
+}
+
+.admin-accordion[open] > .admin-accordion-summary {
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-soft);
+}
+
+.admin-accordion-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-width: 0;
+}
+
+.admin-accordion-chevron {
+  font-size: 0.78rem;
+  color: var(--primary);
+  font-weight: 800;
+  flex-shrink: 0;
+  width: 1rem;
+  text-align: center;
+}
+
+.admin-accordion-title {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.admin-accordion-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.admin-accordion-body {
+  padding: 1rem;
+}
+
+.admin-accordion .admin-accordion {
+  margin-bottom: 0.65rem;
+  box-shadow: none;
+}

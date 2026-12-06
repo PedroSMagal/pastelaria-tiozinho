@@ -1,4 +1,4 @@
-const CACHE_NAME = "pastelaria-tiozinho-v2";
+const CACHE_NAME = "pastelaria-tiozinho-v3";
 const ASSETS = [
   "./",
   "./index.html",

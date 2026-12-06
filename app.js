@@ -17,14 +17,25 @@ const adminProvisionClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   }
 });
 
-// ==================== TEMA (PADRÃO CLARO + TOGGLE LUA/SOL) ====================
+// ==================== TEMA & SUBGRUPOS FIXOS ====================
 const THEME_KEY = "pastelaria_theme_pref";
+const ALERT_PREFS_KEY = "pastelaria_alert_prefs_v1";
+
+const FIXED_SUBGRUPOS = [
+  "Pastel",
+  "Limpeza",
+  "Descartáveis",
+  "Embalagens e Delivery",
+  "Bebidas",
+  "Massa",
+  "Salgado"
+];
 
 const SUBGRUPO_EMOJIS = {
   "Pastel": "🥟",
   "Limpeza": "🧹",
   "Descartáveis": "🥤",
-  "Embalagens": "📦",
+  "Embalagens e Delivery": "📦",
   "Bebidas": "🧃",
   "Massa": "🫓",
   "Salgado": "🥐"
@@ -36,7 +47,13 @@ function getSubgrupoEmoji(subgrupo) {
   const foundKey = Object.keys(SUBGRUPO_EMOJIS).find(
     (k) => k.toLowerCase() === clean.toLowerCase()
   );
-  return foundKey ? SUBGRUPO_EMOJIS[foundKey] : "🍽️";
+  return foundKey ? SUBGRUPO_EMOJIS[foundKey] : "🥟";
+}
+
+function normalizeSubgrupo(raw) {
+  const clean = String(raw || "").trim();
+  const found = FIXED_SUBGRUPOS.find((s) => s.toLowerCase() === clean.toLowerCase());
+  return found || "Pastel";
 }
 
 function getResolvedTheme() {
@@ -65,6 +82,28 @@ function applyTheme(pref = null) {
   updateThemeToggleButton(target);
 }
 
+function getAlertPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ALERT_PREFS_KEY) || "{}");
+    return {
+      fornecedorDiasAntes: Math.max(0, Number(raw.fornecedorDiasAntes ?? 3)),
+      dividaDiasAntes: Math.max(0, Number(raw.dividaDiasAntes ?? 3))
+    };
+  } catch {
+    return { fornecedorDiasAntes: 3, dividaDiasAntes: 3 };
+  }
+}
+
+function saveAlertPrefs(prefs) {
+  localStorage.setItem(
+    ALERT_PREFS_KEY,
+    JSON.stringify({
+      fornecedorDiasAntes: Math.max(0, Number(prefs.fornecedorDiasAntes ?? 3)),
+      dividaDiasAntes: Math.max(0, Number(prefs.dividaDiasAntes ?? 3))
+    })
+  );
+}
+
 // ==================== STATE ====================
 const state = {
   session: null,
@@ -73,6 +112,7 @@ const state = {
   adminMarketMode: "low",
   financeSubTab: "resumo",
   staleDays: 7,
+  alertPrefs: getAlertPrefs(),
   produtos: [],
   categorias: [],
   fornecedores: [],
@@ -104,7 +144,8 @@ const state = {
     finDataIni: "",
     finDataFim: ""
   },
-  compraCart: {}
+  compraCart: {},
+  adminOpenPanels: {}
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -156,6 +197,27 @@ async function safeDbUpdate(table, payload, matchCol, matchVal) {
     return { data: null, error };
   }
   return { data: null, error: { message: `Falha ao atualizar ${table}` } };
+}
+
+async function resolveCategoriaIdForSubgrupo(subgrupoNome) {
+  const clean = normalizeSubgrupo(subgrupoNome);
+  const existing = state.categorias.find(
+    (c) => String(c.nome || "").trim().toLowerCase() === clean.toLowerCase()
+  );
+  if (existing?.id) return existing.id;
+
+  const { data: created } = await safeDbInsert(
+    "categorias",
+    { nome: clean, ativo: true },
+    { returnRow: true }
+  );
+  if (created?.id) {
+    state.categorias.push(created);
+    return created.id;
+  }
+
+  const fallback = state.categorias[0];
+  return fallback?.id || null;
 }
 
 // ==================== PWA & NOTIFICAÇÕES ====================
@@ -407,6 +469,44 @@ function getPontoDateStr(r) {
   return getLocalDateStr(d);
 }
 
+function formatDurationMinutes(mins) {
+  const total = Math.max(0, Math.round(Number(mins || 0)));
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  if (h === 0) return `${m}min`;
+  return m === 0 ? `${h}h` : `${h}h ${m}min`;
+}
+
+function calcularJornadaPorDia(uPontos) {
+  const byDay = {};
+  for (const r of uPontos) {
+    const dStr = getPontoDateStr(r);
+    if (!dStr) continue;
+    if (!byDay[dStr]) byDay[dStr] = { data: dStr, entrada: null, saida: null };
+    const t = new Date(r.criado_em).getTime();
+    if (Number.isNaN(t)) continue;
+    if (r.tipo === "SAIDA") {
+      if (!byDay[dStr].saida || t > byDay[dStr].saida) byDay[dStr].saida = t;
+    } else {
+      if (!byDay[dStr].entrada || t < byDay[dStr].entrada) byDay[dStr].entrada = t;
+    }
+  }
+
+  let totalMinutes = 0;
+  const dias = Object.values(byDay)
+    .sort((a, b) => b.data.localeCompare(a.data))
+    .map((item) => {
+      let minutos = null;
+      if (item.entrada && item.saida && item.saida > item.entrada) {
+        minutos = Math.round((item.saida - item.entrada) / 60000);
+        totalMinutes += minutos;
+      }
+      return { ...item, minutos };
+    });
+
+  return { totalMinutes, dias };
+}
+
 function daysUntilDate(dateStr) {
   if (!dateStr) return null;
   const clean = String(dateStr).slice(0, 10);
@@ -452,7 +552,8 @@ function formatRecorrenciaLabel(obj) {
 }
 
 function getSubgrupo(p) {
-  return (p.subgrupo && p.subgrupo.trim()) || (p.categoria_nome && p.categoria_nome.trim()) || "Pastel";
+  const raw = (p.subgrupo && p.subgrupo.trim()) || (p.categoria_nome && p.categoria_nome.trim()) || "Pastel";
+  return normalizeSubgrupo(raw);
 }
 
 function getProdutoLabelWithEmoji(p) {
@@ -473,22 +574,7 @@ function isLowStock(p) {
 }
 
 function getAllSubgrupos() {
-  const set = new Set([
-    "Pastel",
-    "Limpeza",
-    "Descartáveis",
-    "Embalagens",
-    "Bebidas",
-    "Massa",
-    "Salgado"
-  ]);
-  for (const c of state.categorias) {
-    if (c.ativo !== false && c.nome) set.add(c.nome.trim());
-  }
-  for (const p of state.produtos) {
-    if (p.ativo !== false) set.add(getSubgrupo(p));
-  }
-  return Array.from(set).sort((a, b) => a.localeCompare(b, "pt-BR"));
+  return [...FIXED_SUBGRUPOS];
 }
 
 function getFilteredProdutos({ onlyLow = false, forceAlpha = false } = {}) {
@@ -504,7 +590,7 @@ function getFilteredProdutos({ onlyLow = false, forceAlpha = false } = {}) {
     list = list.filter((p) => (p.nome || "").toLowerCase().includes(q) || getSubgrupo(p).toLowerCase().includes(q));
   }
   if (sub && sub !== "TODOS") {
-    list = list.filter((p) => getSubgrupo(p) === sub);
+    list = list.filter((p) => getSubgrupo(p) === normalizeSubgrupo(sub));
   }
 
   list.sort((a, b) => {
@@ -604,6 +690,66 @@ function buildFilterBar(container, { showSort = true, defaultSort = "desatualiza
   container.append(bar);
 }
 
+function createAdminAccordion({
+  key,
+  title,
+  subtitle = "",
+  badgeText = "",
+  badgeClass = "badge-neutral",
+  accentColor = "",
+  defaultOpen = false,
+  headerActions = [],
+  onToggle = null,
+  children = []
+}) {
+  const isOpen = Object.prototype.hasOwnProperty.call(state.adminOpenPanels, key)
+    ? Boolean(state.adminOpenPanels[key])
+    : Boolean(defaultOpen);
+
+  const details = el("details", {
+    class: "card admin-accordion",
+    style: accentColor ? `border-left: 5px solid ${accentColor};` : null,
+    open: isOpen ? "open" : null
+  });
+
+  const chevron = el("span", {
+    class: "admin-accordion-chevron",
+    text: isOpen ? "▼" : "▶"
+  });
+
+  const rightControls = el("div", {
+    class: "admin-accordion-actions",
+    onClick: (e) => e.stopPropagation()
+  }, [
+    badgeText ? el("span", { class: `badge ${badgeClass}`, text: badgeText }) : null,
+    ...headerActions.filter(Boolean)
+  ]);
+
+  const summary = el("summary", { class: "admin-accordion-summary" }, [
+    el("div", { class: "admin-accordion-title-wrap" }, [
+      chevron,
+      el("div", {}, [
+        el("div", { class: "admin-accordion-title", text: title }),
+        subtitle ? el("div", { class: "page-subtitle", text: subtitle }) : null
+      ])
+    ]),
+    rightControls
+  ]);
+
+  const body = el("div", { class: "admin-accordion-body" }, children.filter(Boolean));
+
+  details.addEventListener("toggle", () => {
+    state.adminOpenPanels[key] = details.open;
+    chevron.textContent = details.open ? "▼" : "▶";
+    if (typeof onToggle === "function") {
+      onToggle(details.open);
+    }
+  });
+
+  details.append(summary, body);
+  return details;
+}
+
 // ==================== COMPRESSÃO ULTRA LEVE DE FOTO + GEOLOCALIZAÇÃO + LIMPEZA 3 MESES ====================
 function compressImageFile(file, maxWidth = 340, quality = 0.48) {
   return new Promise((resolve, reject) => {
@@ -678,13 +824,11 @@ function getDiasSemFotoDoFuncionario(u, diasLookback = 14) {
 
     const dateStr = getLocalDateStr(d);
 
-    // Ignora se havia folga programada
     const temFolga = state.escalas.some(
       (f) => f.usuario_id === u.id && String(f.data_folga || "").slice(0, 10) === dateStr
     );
     if (temFolga) continue;
 
-    // Ignora se a falta já foi registrada oficialmente
     const faltaJaLancada = state.faltas.some(
       (fl) => fl.usuario_id === u.id && String(fl.data_falta || "").slice(0, 10) === dateStr
     );
@@ -1016,9 +1160,10 @@ function renderMain() {
   renderAdminHub(container);
 }
 
-// ==================== FICHA COMPLETA DO FUNCIONÁRIO (ADMIN) ====================
+// ==================== FICHA COMPLETA DO FUNCIONÁRIO (ADMIN + TEMPO TRABALHADO) ====================
 function abrirModalFichaFuncionario(u) {
   const uPontos = state.registrosPonto.filter((r) => r.usuario_id === u.id);
+  const jornada = calcularJornadaPorDia(uPontos);
   const uFaltas = state.faltas.filter((f) => f.usuario_id === u.id);
   const uDiasSemFoto = getDiasSemFotoDoFuncionario(u, 14);
   const uValesAbertos = state.pagamentosFunc.filter(
@@ -1033,6 +1178,10 @@ function abrirModalFichaFuncionario(u) {
   openModal(`📋 Ficha Completa — ${getUserDisplayName(u)}`, (body) => {
     body.append(
       el("div", { class: "stats-grid" }, [
+        el("div", { class: "stat-box" }, [
+          el("div", { class: "stat-label", text: "Tempo Total Trabalhado" }),
+          el("div", { class: "stat-value", style: "color:var(--primary);", text: formatDurationMinutes(jornada.totalMinutes) })
+        ]),
         el("div", { class: "stat-box" }, [
           el("div", { class: "stat-label", text: "Salário Base" }),
           el("div", { class: "stat-value", text: formatMoney(u.valor_base_pagamento || 0) })
@@ -1075,6 +1224,38 @@ function abrirModalFichaFuncionario(u) {
           : null
       ])
     );
+
+    // 0. Tempo trabalhado por dia (Entrada x Saída)
+    const boxJornada = el("div", { class: "card" }, [
+      el("h4", { class: "card-title", text: `⏱️ Tempo Trabalhado por Dia (Total: ${formatDurationMinutes(jornada.totalMinutes)})` })
+    ]);
+    if (!jornada.dias.length) {
+      boxJornada.append(el("p", { class: "page-subtitle", text: "Sem registros de entrada e saída para calcular tempo trabalhado." }));
+    } else {
+      for (const jd of jornada.dias.slice(0, 15)) {
+        const entTxt = jd.entrada
+          ? new Date(jd.entrada).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })
+          : "—";
+        const saiTxt = jd.saida
+          ? new Date(jd.saida).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })
+          : "—";
+        boxJornada.append(
+          el("div", { class: "item-row" }, [
+            el("div", { class: "item-top" }, [
+              el("div", {}, [
+                el("strong", { text: formatDateBR(jd.data) }),
+                el("div", { class: "page-subtitle", text: `Entrada: ${entTxt} • Saída: ${saiTxt}` })
+              ]),
+              el("span", {
+                class: `badge ${jd.minutos !== null ? "badge-success" : "badge-warning"}`,
+                text: jd.minutos !== null ? formatDurationMinutes(jd.minutos) : "Incompleto"
+              })
+            ])
+          ])
+        );
+      }
+    }
+    body.append(boxJornada);
 
     // 1. Dias sem foto (Faltas automáticas pendentes)
     if (uDiasSemFoto.length) {
@@ -1247,9 +1428,8 @@ function abrirModalEditarUsuario(u) {
       el("option", { value: "MENSAL_FIXO", text: "Mensal Fixo", selected: u.forma_pagamento_salario === "MENSAL_FIXO" })
     ]);
     const valBaseInp = createMoneyInput({ value: u.valor_base_pagamento || 0, placeholder: "0,00" });
-    const recFields = buildRecorrenciaFields(`edit-user-${u.id}`, u);
+    const recFields = buildRecorrenciaFields(`edit-user-${u.id}`, u, { allowDiaria: true });
 
-    // Função terceirizada: Produção de Massa
     const fazMassaChkId = nextFieldId("edit-faz-massa");
     const fazMassaChk = el("input", {
       id: fazMassaChkId,
@@ -1578,6 +1758,133 @@ function abrirModalAdicionarDivida() {
         formField("Frequência", recSel),
         formField("Valor (R$)", valInp, { required: true })
       ]),
+      btnSalvar
+    );
+  });
+}
+
+// ==================== EDITAR ITEM / PRODUTO ====================
+function abrirModalEditarProduto(p) {
+  openModal(`✏️ Editar Item — ${p.nome}`, (body) => {
+    const nomeInp = el("input", { type: "text", value: p.nome || "" });
+    const subSel = el("select", {}, [
+      ...FIXED_SUBGRUPOS.map((s) =>
+        el("option", {
+          value: s,
+          text: `${getSubgrupoEmoji(s)} ${s}`,
+          selected: getSubgrupo(p) === s
+        })
+      )
+    ]);
+    const unInp = el("input", { type: "text", value: p.unidade || "un" });
+    const minInp = el("input", { type: "number", step: "any", min: "0", value: p.limite_minimo ?? 0 });
+    const qtdInp = el("input", { type: "number", step: "any", min: "0", value: p.quantidade_atual ?? 0 });
+
+    const temFornInit = Boolean(p.fornecedor_id) || Number(p.preco_padrao || 0) > 0;
+    const temFornChkId = nextFieldId("edit-tem-forn");
+    const temFornChk = el("input", {
+      id: temFornChkId,
+      type: "checkbox",
+      checked: temFornInit,
+      style: "width:20px; height:20px; accent-color: var(--primary);"
+    });
+
+    const fornSel = el("select", {}, [
+      el("option", { value: "", text: "Selecione o fornecedor..." }),
+      ...state.fornecedores
+        .filter((f) => f.ativo !== false)
+        .map((f) => el("option", { value: f.id, text: f.nome, selected: p.fornecedor_id === f.id }))
+    ]);
+    const tipoPrecoSel = el("select", {}, [
+      el("option", { value: "FIXO", text: "Preço Fixo por Unidade/Litro", selected: (p.tipo_precificacao || "FIXO") === "FIXO" }),
+      el("option", { value: "VARIAVEL", text: "Valor Variável (ex: Por peso)", selected: p.tipo_precificacao === "VARIAVEL" })
+    ]);
+    const precoPadraoInp = createMoneyInput({ value: p.preco_padrao || 0, placeholder: "0,00" });
+
+    const fornWrap = el("div", { class: "grid-3" }, [
+      formField("Fornecedor", fornSel),
+      formField("Tipo de Preço", tipoPrecoSel),
+      formField("Preço Padrão (R$)", precoPadraoInp)
+    ]);
+
+    const syncForn = () => {
+      const active = temFornChk.checked;
+      fornSel.disabled = !active;
+      tipoPrecoSel.disabled = !active;
+      precoPadraoInp.disabled = !active;
+      fornWrap.style.opacity = active ? "1" : "0.55";
+      if (!active) {
+        fornSel.value = "";
+        precoPadraoInp.value = "";
+      }
+    };
+    temFornChk.addEventListener("change", syncForn);
+    syncForn();
+
+    const btnSalvar = el("button", {
+      type: "button",
+      class: "btn btn-success btn-block",
+      text: "✓ Salvar Alterações do Item",
+      onClick: async () => {
+        const novoNome = nomeInp.value.trim();
+        if (!novoNome) {
+          showToast("Informe o nome do item.", "error");
+          return;
+        }
+        const subgrupoFinal = normalizeSubgrupo(subSel.value);
+        const catId = await resolveCategoriaIdForSubgrupo(subgrupoFinal);
+        const hasForn = temFornChk.checked;
+        const nowIso = new Date().toISOString();
+
+        const { error } = await safeDbUpdate(
+          "produtos",
+          {
+            nome: novoNome,
+            emoji: getSubgrupoEmoji(subgrupoFinal),
+            subgrupo: subgrupoFinal,
+            categoria_nome: subgrupoFinal,
+            ...(catId ? { categoria_id: catId } : {}),
+            unidade: unInp.value.trim() || "un",
+            limite_minimo: Number(minInp.value || 0),
+            quantidade_atual: Number(qtdInp.value || 0),
+            fornecedor_id: hasForn && fornSel.value ? fornSel.value : null,
+            tipo_precificacao: hasForn ? tipoPrecoSel.value : "VARIAVEL",
+            preco_padrao: hasForn ? parseMoneyInput(precoPadraoInp.value) : 0,
+            atualizado_em: nowIso
+          },
+          "id",
+          p.id
+        );
+
+        if (error) {
+          showToast(`Erro ao atualizar item: ${error.message}`, "error");
+          return;
+        }
+
+        closeModal();
+        showToast("Item atualizado com sucesso!", "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    body.append(
+      el("div", { class: "grid-2" }, [
+        formField("Nome do Item", nomeInp, { required: true }),
+        formField("Subgrupo", subSel, { required: true })
+      ]),
+      el("div", { class: "grid-3" }, [
+        formField("Unidade", unInp),
+        formField("Limite Mínimo", minInp),
+        formField("Quantidade Atual", qtdInp)
+      ]),
+      el("div", { class: "item-row", style: "margin-bottom:0.75rem; padding:0.65rem 0.8rem;" }, [
+        el("label", {
+          for: temFornChkId,
+          style: "display:flex; align-items:center; gap:0.55rem; margin:0; cursor:pointer; font-weight:700;"
+        }, [temFornChk, "Possui fornecedor / preço padrão?"])
+      ]),
+      fornWrap,
       btnSalvar
     );
   });
@@ -1979,7 +2286,6 @@ function renderFuncPontoEntrada(container) {
     ])
   );
 
-  // Status de hoje
   container.append(
     el("div", { class: "stats-grid" }, [
       el("div", { class: "stat-box" }, [
@@ -2161,7 +2467,7 @@ function renderFuncVales(container) {
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "💸 Vale / Adiantamento" }),
-        el("p", { class: "page-subtitle", text: "Registre dinheiro ou itens pegos para abater no pagamento do final do mês" })
+        el("p", { class: "page-subtitle", text: "Registre dinheiro ou itens pegos para descontar no pagamento do final do mês" })
       ])
     ])
   );
@@ -2960,20 +3266,65 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
 
 function renderAdminComprasMercado(container) {
   const mode = state.adminMarketMode || "low";
-  renderCompradorLista(container, { onlyLow: mode === "low", showAdminSubtabs: true });
+  const lowCount = state.produtos.filter((p) => p.ativo !== false && isLowStock(p)).length;
+  const cartCount = Object.keys(state.compraCart).length;
+
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "🛒 Compras em Mercado" }),
+        el("p", { class: "page-subtitle", text: "Clique em uma seção abaixo para abrir a lista de compras ou o histórico" })
+      ]),
+      el("div", { style: "display:flex; gap:0.4rem; flex-wrap:wrap;" }, [
+        el("button", {
+          type: "button",
+          class: `btn btn-sm ${mode === "low" ? "btn-primary" : "btn-outline"}`,
+          text: `🛒 Lista de Mercado (${lowCount})`,
+          onClick: () => {
+            state.adminMarketMode = "low";
+            state.adminOpenPanels["adm-mercado-lista"] = true;
+            renderMain();
+          }
+        }),
+        el("button", {
+          type: "button",
+          class: `btn btn-sm ${mode !== "low" ? "btn-primary" : "btn-outline"}`,
+          text: "🔎 Todos os Produtos",
+          onClick: () => {
+            state.adminMarketMode = "all";
+            state.adminOpenPanels["adm-mercado-lista"] = true;
+            renderMain();
+          }
+        })
+      ])
+    ])
+  );
+
+  const listaBody = el("div", {});
+  renderCompradorLista(listaBody, { onlyLow: mode === "low", showAdminSubtabs: false });
+  const firstHeader = listaBody.querySelector(".page-header");
+  if (firstHeader) firstHeader.remove();
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-mercado-lista",
+      title: mode === "low" ? "🛒 Lista de Mercado & Finalizar Compra" : "🔎 Todos os Produtos & Finalizar Compra",
+      subtitle: "Marque os itens pegos e registre o pagamento no final",
+      badgeText: cartCount > 0 ? `${cartCount} no carrinho` : `${lowCount} em falta`,
+      badgeClass: cartCount > 0 ? "badge-success" : lowCount > 0 ? "badge-danger" : "badge-neutral",
+      children: [listaBody]
+    })
+  );
 
   const userMap = Object.fromEntries(state.usuarios.map((u) => [u.id, u]));
-  const histCard = el("div", { class: "card", style: "margin-top:1rem;" }, [
-    el("h3", { class: "card-title", text: "🧾 Últimas Compras Realizadas em Mercado" })
-  ]);
-
+  const histItems = [];
   if (!state.compras.length) {
-    histCard.append(el("p", { class: "page-subtitle", text: "Nenhuma compra registrada ainda." }));
+    histItems.push(el("p", { class: "page-subtitle", text: "Nenhuma compra registrada ainda." }));
   } else {
     for (const c of state.compras.slice(0, 15)) {
       const compradorNome = getUserDisplayName(userMap[c.comprador_id], "Equipe");
       const parc = Number(c.parcelas || 1);
-      histCard.append(
+      histItems.push(
         el("div", { class: "item-row" }, [
           el("div", { class: "item-top" }, [
             el("div", {}, [
@@ -2986,7 +3337,17 @@ function renderAdminComprasMercado(container) {
       );
     }
   }
-  container.append(histCard);
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-mercado-historico",
+      title: "🧾 Últimas Compras Realizadas em Mercado",
+      subtitle: "Histórico recente de compras feitas pela equipe",
+      badgeText: `${state.compras.length} registro(s)`,
+      badgeClass: "badge-info",
+      children: histItems
+    })
+  );
 }
 
 function renderCompradorHistorico(container) {
@@ -3016,6 +3377,7 @@ function renderCompradorHistorico(container) {
 
 // ==================== PERFIL ADMINISTRADOR — INÍCIO CRÍTICO ====================
 function renderAdminHub(container) {
+  const { fornecedorDiasAntes, dividaDiasAntes } = state.alertPrefs;
   const ativos = state.produtos.filter((p) => p.ativo !== false);
   const baixos = ativos.filter(isLowStock);
   const desatualizados = ativos.filter(isStale);
@@ -3028,7 +3390,7 @@ function renderAdminHub(container) {
   const fornecedoresPertoPrazo = state.fornecedores.filter((f) => {
     if (f.ativo === false || !f.proxima_data_pagamento) return false;
     const dias = daysUntilDate(f.proxima_data_pagamento);
-    return dias !== null && dias <= 3;
+    return dias !== null && dias <= fornecedorDiasAntes;
   });
 
   const funcionariosPertoPrazo = state.usuarios.filter((u) => {
@@ -3040,14 +3402,17 @@ function renderAdminHub(container) {
   const dividasCriticas = state.dividasAdmin.filter((d) => {
     if (d.status === "PAGO") return false;
     const dias = daysUntilDate(d.data_vencimento);
-    return dias !== null && dias <= 3;
+    return dias !== null && dias <= dividaDiasAntes;
   });
 
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "Painel Crítico do Administrador" }),
-        el("p", { class: "page-subtitle", text: "Alertas urgentes, prazos de fornecedores, produtos faltando e pendências" })
+        el("p", {
+          class: "page-subtitle",
+          text: `Clique em cada seção para expandir • Alertas: fornecedores (${fornecedorDiasAntes}d) e dívidas (${dividaDiasAntes}d)`
+        })
       ]),
       el("div", { style: "display:flex; gap:0.45rem; flex-wrap:wrap;" }, [
         el("button", {
@@ -3090,22 +3455,20 @@ function renderAdminHub(container) {
     ]),
     el("div", { class: "stats-grid" }, [
       el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Produtos Faltando" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: String(baixos.length) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Fornecedores ≤ 3 dias" }), el("div", { class: "stat-value", style: "color:var(--warning);", text: String(fornecedoresPertoPrazo.length) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Dívidas ≤ 3 dias" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: String(dividasCriticas.length) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: `Fornecedores ≤ ${fornecedorDiasAntes}d` }), el("div", { class: "stat-value", style: "color:var(--warning);", text: String(fornecedoresPertoPrazo.length) })]),
+      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: `Dívidas ≤ ${dividaDiasAntes}d` }), el("div", { class: "stat-value", style: "color:var(--danger);", text: String(dividasCriticas.length) })]),
       el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total a Pagar Fornecedores" }), el("div", { class: "stat-value", text: formatMoney(dividaFornecedores) })])
     ])
   );
 
-  const fornPrazoCard = el("div", { class: "card", style: fornecedoresPertoPrazo.length ? "border-left: 5px solid var(--danger);" : "" }, [
-    el("h3", { class: "card-title", text: "🏭 Fornecedores Perto do Prazo (3 dias ou menos)" })
-  ]);
+  const fornChildren = [];
   if (!fornecedoresPertoPrazo.length) {
-    fornPrazoCard.append(el("p", { class: "page-subtitle", text: "Nenhum fornecedor com vencimento nos próximos 3 dias." }));
+    fornChildren.push(el("p", { class: "page-subtitle", text: `Nenhum fornecedor com vencimento nos próximos ${fornecedorDiasAntes} dia(s).` }));
   } else {
     for (const f of fornecedoresPertoPrazo) {
       const dias = daysUntilDate(f.proxima_data_pagamento);
       const prazoTxt = dias < 0 ? `Atrasado há ${Math.abs(dias)} dia(s)` : dias === 0 ? "Vence HOJE" : `Faltam ${dias} dia(s)`;
-      fornPrazoCard.append(
+      fornChildren.push(
         el("div", { class: "item-row alert-low" }, [
           el("div", { class: "item-top" }, [
             el("div", {}, [
@@ -3126,16 +3489,25 @@ function renderAdminHub(container) {
       );
     }
   }
-  container.append(fornPrazoCard);
 
-  const lowCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "🚨 Produtos Faltando (Abaixo do Limite Mínimo)" })
-  ]);
+  container.append(
+    createAdminAccordion({
+      key: "adm-hub-fornecedores",
+      title: `🏭 Fornecedores Perto do Prazo (${fornecedorDiasAntes} dia(s) ou menos)`,
+      subtitle: "Vencimentos próximos ou em atraso",
+      badgeText: `${fornecedoresPertoPrazo.length} alerta(s)`,
+      badgeClass: fornecedoresPertoPrazo.length ? "badge-danger" : "badge-success",
+      accentColor: fornecedoresPertoPrazo.length ? "var(--danger)" : "",
+      children: fornChildren
+    })
+  );
+
+  const lowChildren = [];
   if (!baixos.length) {
-    lowCard.append(el("p", { class: "page-subtitle", text: "Todos os produtos estão acima ou no limite mínimo." }));
+    lowChildren.push(el("p", { class: "page-subtitle", text: "Todos os produtos estão acima ou no limite mínimo." }));
   } else {
     for (const p of baixos) {
-      lowCard.append(
+      lowChildren.push(
         el("div", { class: "item-row alert-low" }, [
           el("div", { class: "item-top" }, [
             el("strong", { text: getProdutoLabelWithEmoji(p) }),
@@ -3145,19 +3517,23 @@ function renderAdminHub(container) {
       );
     }
   }
-  container.append(lowCard);
 
-  const critCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "⚠️ Outros Alertas Críticos" })
-  ]);
+  container.append(
+    createAdminAccordion({
+      key: "adm-hub-produtos-baixos",
+      title: "🚨 Produtos Faltando (Abaixo do Limite Mínimo)",
+      subtitle: "Itens que precisam de reposição",
+      badgeText: `${baixos.length} item(ns)`,
+      badgeClass: baixos.length ? "badge-danger" : "badge-success",
+      children: lowChildren
+    })
+  );
 
-  let hasCrit = false;
-
+  const critChildren = [];
   for (const d of dividasCriticas) {
-    hasCrit = true;
     const dias = daysUntilDate(d.data_vencimento);
     const restante = Math.max(Number(d.valor_total || 0) - Number(d.valor_pago || 0), 0);
-    critCard.append(
+    critChildren.push(
       el("div", { class: "item-row alert-low" }, [
         el("div", { class: "item-top" }, [
           el("strong", { text: `📌 Dívida: ${d.titulo} (${dias < 0 ? "Vencida" : dias === 0 ? "Vence hoje" : `Faltam ${dias}d`})` }),
@@ -3168,9 +3544,8 @@ function renderAdminHub(container) {
   }
 
   for (const u of funcionariosPertoPrazo) {
-    hasCrit = true;
     const dias = daysUntilDate(u.proxima_data_pagamento);
-    critCard.append(
+    critChildren.push(
       el("div", { class: "item-row" }, [
         el("div", { class: "item-top" }, [
           el("strong", { text: `👷 Pagamento de ${getUserDisplayName(u)} (${dias <= 0 ? "Hoje / Atrasado" : `Faltam ${dias}d`})` }),
@@ -3181,8 +3556,7 @@ function renderAdminHub(container) {
   }
 
   if (overdueDeliveries.length > 0) {
-    hasCrit = true;
-    critCard.append(
+    critChildren.push(
       el("div", { class: "item-row alert-low" }, [
         el("div", { class: "item-top" }, [
           el("strong", { text: `🚚 ${overdueDeliveries.length} entrega(s) de fornecedor há mais de 1 dia sem confirmação` }),
@@ -3192,6 +3566,7 @@ function renderAdminHub(container) {
             text: "Ver Entregas",
             onClick: () => {
               state.activeTab = "fornecedores";
+              state.adminOpenPanels["adm-forn-recebimentos"] = true;
               renderNav();
               renderMain();
             }
@@ -3202,8 +3577,7 @@ function renderAdminHub(container) {
   }
 
   if (desatualizados.length > 0) {
-    hasCrit = true;
-    critCard.append(
+    critChildren.push(
       el("div", { class: "item-row" }, [
         el("div", { class: "item-top" }, [
           el("strong", { text: `📋 ${desatualizados.length} produto(s) com conferência desatualizada (> ${state.staleDays} dias)` }),
@@ -3213,14 +3587,24 @@ function renderAdminHub(container) {
     );
   }
 
-  if (!hasCrit) {
-    critCard.append(el("p", { class: "page-subtitle", text: "Nenhum outro alerta crítico no momento." }));
+  const totalOutrosAlertas = critChildren.length;
+  if (!totalOutrosAlertas) {
+    critChildren.push(el("p", { class: "page-subtitle", text: "Nenhum outro alerta crítico no momento." }));
   }
 
-  container.append(critCard);
+  container.append(
+    createAdminAccordion({
+      key: "adm-hub-outros-alertas",
+      title: "⚠️ Outros Alertas Críticos",
+      subtitle: "Dívidas vencendo, salários próximos, entregas atrasadas e estoque desatualizado",
+      badgeText: `${totalOutrosAlertas} alerta(s)`,
+      badgeClass: totalOutrosAlertas ? "badge-warning" : "badge-success",
+      children: critChildren
+    })
+  );
 }
 
-// ==================== FORNECEDORES ====================
+// ==================== FORNECEDORES (SEM DIÁRIA) ====================
 function formatWhatsAppOrderMessage(fornecedor, itens) {
   const lines = [
     `*PASTELARIA DO TIOZINHO*`,
@@ -3437,13 +3821,13 @@ function abrirModalLancamentoDividaFornecedor(fornecedor) {
   });
 }
 
-function buildRecorrenciaFields(prefix, initial = {}) {
+function buildRecorrenciaFields(prefix, initial = {}, { allowDiaria = false } = {}) {
   const recSel = el("select", {}, [
     el("option", { value: "SOB_DEMANDA", text: "Sob demanda / Sem data fixa", selected: (initial.recorrencia_pagamento || "SOB_DEMANDA") === "SOB_DEMANDA" }),
     el("option", { value: "MENSAL_DIA", text: "Todo dia X do mês", selected: initial.recorrencia_pagamento === "MENSAL_DIA" }),
     el("option", { value: "QUINZENAL", text: "A cada 2 semanas (Quinzenal)", selected: initial.recorrencia_pagamento === "QUINZENAL" }),
     el("option", { value: "SEMANAL", text: "Toda semana", selected: initial.recorrencia_pagamento === "SEMANAL" }),
-    el("option", { value: "DIARIA", text: "Por diária", selected: initial.recorrencia_pagamento === "DIARIA" })
+    allowDiaria ? el("option", { value: "DIARIA", text: "Por diária", selected: initial.recorrencia_pagamento === "DIARIA" }) : null
   ]);
 
   const diaMesInp = el("input", {
@@ -3509,20 +3893,21 @@ function buildRecorrenciaFields(prefix, initial = {}) {
 }
 
 function renderAdminFornecedores(container) {
+  const { fornecedorDiasAntes } = state.alertPrefs;
+
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "Fornecedores, Dívidas e Pedidos" }),
-        el("p", { class: "page-subtitle", text: "Gerencie valores fixos, valores variáveis, datas de pagamento e pedidos" })
+        el("p", { class: "page-subtitle", text: `Clique em cada seção ou fornecedor para abrir • Alerta configurado para ${fornecedorDiasAntes} dia(s) antes` })
       ])
     ])
   );
 
-  const addCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Novo Fornecedor" })]);
   const nomeInput = el("input", { type: "text", placeholder: "Nome do fornecedor" });
   const telInput = el("input", { type: "tel", placeholder: "Ex: 73999999999" });
   const msgInput = el("input", { type: "text", placeholder: "Observação padrão (opcional)" });
-  const recFields = buildRecorrenciaFields("forn-new");
+  const recFields = buildRecorrenciaFields("forn-new", {}, { allowDiaria: false });
 
   const btnSaveForn = el("button", {
     type: "button",
@@ -3556,18 +3941,29 @@ function renderAdminFornecedores(container) {
     }
   });
 
-  addCard.append(
-    el("div", { class: "grid-3" }, [
-      formField("Nome do fornecedor", nomeInput, { required: true }),
-      formField("Telefone / WhatsApp", telInput),
-      formField("Mensagem / Obs. Padrão", msgInput)
-    ]),
-    recFields.wrapper,
-    btnSaveForn
-  );
-  container.append(addCard);
-
   container.append(
+    createAdminAccordion({
+      key: "adm-forn-novo",
+      title: "+ Novo Fornecedor",
+      subtitle: "Cadastrar fornecedor, WhatsApp e frequência de pagamento",
+      children: [
+        el("div", { class: "grid-3" }, [
+          formField("Nome do fornecedor", nomeInput, { required: true }),
+          formField("Telefone / WhatsApp", telInput),
+          formField("Mensagem / Obs. Padrão", msgInput)
+        ]),
+        recFields.wrapper,
+        btnSaveForn
+      ]
+    })
+  );
+
+  const q = state.filters.fornecedorSearch.trim().toLowerCase();
+  const list = state.fornecedores.filter(
+    (f) => f.ativo !== false && (!q || (f.nome || "").toLowerCase().includes(q) || getFornecedorPhone(f).includes(q))
+  );
+
+  const fornecedoresChildren = [
     el("div", { class: "filter-bar" }, [
       el("input", {
         type: "search",
@@ -3580,12 +3976,11 @@ function renderAdminFornecedores(container) {
         }
       })
     ])
-  );
+  ];
 
-  const q = state.filters.fornecedorSearch.trim().toLowerCase();
-  const list = state.fornecedores.filter(
-    (f) => f.ativo !== false && (!q || (f.nome || "").toLowerCase().includes(q) || getFornecedorPhone(f).includes(q))
-  );
+  if (!list.length) {
+    fornecedoresChildren.push(el("p", { class: "page-subtitle", text: "Nenhum fornecedor encontrado." }));
+  }
 
   for (const f of list) {
     const prodsForn = state.produtos.filter((p) => p.ativo !== false && p.fornecedor_id === f.id);
@@ -3600,26 +3995,20 @@ function renderAdminFornecedores(container) {
       checked: lowProds.length > 0
     }));
 
-    const card = el("div", { class: "card" });
     const diasProx = daysUntilDate(f.proxima_data_pagamento);
-    const pertoPrazo = diasProx !== null && diasProx <= 3;
-
-    const debtBadge = el("span", {
-      class: `badge ${Number(f.saldo_devedor || 0) > 0 ? "badge-danger" : "badge-success"}`,
-      text: `Deve: ${formatMoney(f.saldo_devedor || 0)}`
-    });
+    const pertoPrazo = diasProx !== null && diasProx <= fornecedorDiasAntes;
 
     const btnLancarDivida = el("button", {
       type: "button",
       class: "btn btn-primary btn-sm",
-      text: "+ Lançar Compra / Dívida",
+      text: "+ Compra / Dívida",
       onClick: () => abrirModalLancamentoDividaFornecedor(f)
     });
 
     const btnPagar = el("button", {
       type: "button",
       class: "btn btn-success btn-sm",
-      text: "Pagar / Abater",
+      text: "Pagar",
       onClick: () => abrirModalPagamentoFornecedor(f)
     });
 
@@ -3658,24 +4047,7 @@ function renderAdminFornecedores(container) {
     });
 
     const rawFone = getFornecedorPhone(f);
-    card.append(
-      el("div", { class: "item-top", style: "margin-bottom:0.65rem;" }, [
-        el("div", {}, [
-          el("strong", { text: f.nome }),
-          el("div", {
-            class: "page-subtitle",
-            text: `WhatsApp: ${rawFone ? `+${normalizePhoneBR(rawFone)}` : "Não informado"} • ${formatRecorrenciaLabel(f)}${f.proxima_data_pagamento ? ` (Próx: ${formatDateBR(f.proxima_data_pagamento)})` : ""}`
-          })
-        ]),
-        el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
-          pertoPrazo ? el("span", { class: "badge badge-warning", text: diasProx <= 0 ? "Prazo hoje/atrasado!" : `Vence em ${diasProx}d` }) : null,
-          debtBadge,
-          btnLancarDivida,
-          btnPagar,
-          btnDelete
-        ])
-      ])
-    );
+    const fornBodyItems = [];
 
     if (itemsDraft.length) {
       for (const it of itemsDraft) {
@@ -3702,7 +4074,7 @@ function renderAdminFornecedores(container) {
           ? ` (${formatMoney(it.valorUnit)}/${it.unidade})`
           : " (Valor por peso/variável)";
 
-        card.append(
+        fornBodyItems.push(
           el("div", { class: "item-row" }, [
             el("div", { style: "display:flex; justify-content:space-between; align-items:center; gap:0.5rem;" }, [
               el("label", { style: "display:flex; align-items:center; gap:0.45rem; margin:0;" }, [chk, `${it.nome}${infoPreco}`]),
@@ -3765,15 +4137,57 @@ function renderAdminFornecedores(container) {
         }
       });
 
-      card.append(btnWpp);
+      fornBodyItems.push(btnWpp);
     } else {
-      card.append(el("p", { class: "page-subtitle", text: "Nenhum produto vinculado a este fornecedor ainda." }));
+      fornBodyItems.push(el("p", { class: "page-subtitle", text: "Nenhum produto vinculado a este fornecedor ainda." }));
     }
 
-    container.append(card);
+    fornecedoresChildren.push(
+      createAdminAccordion({
+        key: `adm-forn-item-${f.id}`,
+        title: f.nome,
+        subtitle: `WhatsApp: ${rawFone ? `+${normalizePhoneBR(rawFone)}` : "Não informado"} • ${formatRecorrenciaLabel(f)}${f.proxima_data_pagamento ? ` (Próx: ${formatDateBR(f.proxima_data_pagamento)})` : ""}`,
+        badgeText: `Deve: ${formatMoney(f.saldo_devedor || 0)}`,
+        badgeClass: Number(f.saldo_devedor || 0) > 0 ? "badge-danger" : "badge-success",
+        accentColor: pertoPrazo ? "var(--warning)" : "",
+        headerActions: [
+          pertoPrazo ? el("span", { class: "badge badge-warning", text: diasProx <= 0 ? "Prazo hoje/atrasado!" : `Vence em ${diasProx}d` }) : null,
+          btnLancarDivida,
+          btnPagar,
+          btnDelete
+        ],
+        children: fornBodyItems
+      })
+    );
   }
 
-  renderRecebimentos(container);
+  container.append(
+    createAdminAccordion({
+      key: "adm-forn-lista",
+      title: "🏭 Fornecedores Cadastrados & Pedidos",
+      subtitle: "Clique para ver fornecedores, dívidas e montar pedidos WhatsApp",
+      badgeText: `${list.length} fornecedor(es)`,
+      badgeClass: "badge-info",
+      children: fornecedoresChildren
+    })
+  );
+
+  const pendingDeliveries = getPendingDeliveries();
+  const recebimentosBody = el("div", {});
+  renderRecebimentos(recebimentosBody);
+  const recHeader = recebimentosBody.querySelector(".page-header");
+  if (recHeader) recHeader.remove();
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-forn-recebimentos",
+      title: "🚚 Recebimento de Entregas",
+      subtitle: "Pedidos pendentes aguardando confirmação de entrega",
+      badgeText: `${pendingDeliveries.length} pendente(s)`,
+      badgeClass: pendingDeliveries.length ? "badge-warning" : "badge-success",
+      children: [recebimentosBody]
+    })
+  );
 }
 
 // ==================== PAGAR MASSAS TERCEIRIZADAS À PARTE (ADMIN) ====================
@@ -4008,7 +4422,7 @@ function renderAdminFuncionariosPainel(container) {
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "👷 Funcionários — Ponto, Faltas, Salário, Vales e Massa" }),
-        el("p", { class: "page-subtitle", text: "Clique em 📋 Ficha para ver fotos de entrada/saída, faltas sem foto, salários, vales e produção de massa" })
+        el("p", { class: "page-subtitle", text: "Clique em cada seção abaixo para abrir as informações ou ações" })
       ])
     ]),
     el("div", { class: "stats-grid" }, [
@@ -4019,10 +4433,8 @@ function renderAdminFuncionariosPainel(container) {
     ])
   );
 
-  // Resumo por Funcionário (com Ficha Completa + Lápis + Pagar Salário + Pagar Massa)
-  const resumoCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "📋 Resumo por Funcionário" })
-  ]);
+  // 1. Resumo
+  const resumoChildren = [];
   for (const u of listaEquipe) {
     const uValesList = valesAbertos.filter((v) => v.usuario_id === u.id);
     const uVales = uValesList.reduce((a, b) => a + Number(b.valor || 0), 0);
@@ -4030,6 +4442,7 @@ function renderAdminFuncionariosPainel(container) {
     const uDiasSemFoto = getDiasSemFotoDoFuncionario(u, 14).length;
     const uMassasPend = massasPendentesAll.filter((m) => m.usuario_id === u.id);
     const uTotalMassa = uMassasPend.reduce((a, b) => a + Number(b.valor_total || 0), 0);
+    const jornada = calcularJornadaPorDia(state.registrosPonto.filter((r) => r.usuario_id === u.id));
 
     const btnFicha = el("button", {
       type: "button",
@@ -4047,14 +4460,14 @@ function renderAdminFuncionariosPainel(container) {
       onClick: () => abrirModalEditarUsuario(u)
     });
 
-    resumoCard.append(
+    resumoChildren.push(
       el("div", { class: "item-row" }, [
         el("div", { class: "item-top" }, [
           el("div", {}, [
             el("strong", { text: getUserDisplayName(u) }),
             el("div", {
               class: "page-subtitle",
-              text: `Salário: ${u.forma_pagamento_salario || "MENSAL"} (${formatMoney(u.valor_base_pagamento || 0)}) • ${formatRecorrenciaLabel(u)}${u.faz_massa ? ` • 🫓 Massa: ${formatMoney(u.valor_por_massa || 0)}/un` : ""}`
+              text: `Tempo: ${formatDurationMinutes(jornada.totalMinutes)} • Salário: ${u.forma_pagamento_salario || "MENSAL"} (${formatMoney(u.valor_base_pagamento || 0)}) • ${formatRecorrenciaLabel(u)}${u.faz_massa ? ` • 🫓 Massa: ${formatMoney(u.valor_por_massa || 0)}/un` : ""}`
             })
           ]),
           el("div", { style: "display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;" }, [
@@ -4083,14 +4496,21 @@ function renderAdminFuncionariosPainel(container) {
       ])
     );
   }
-  container.append(resumoCard);
 
-  // Lançar Produção de Massa Terceirizada (Admin)
+  container.append(
+    createAdminAccordion({
+      key: "adm-func-resumo",
+      title: "📋 Resumo",
+      subtitle: "Jornada, vales, faltas, ficha com fotos e pagamento de salário por funcionário",
+      badgeText: `${listaEquipe.length} membro(s)`,
+      badgeClass: "badge-info",
+      children: resumoChildren
+    })
+  );
+
+  // 2. Produção de Massa Terceirizada (se houver masseiros)
   const masseiros = listaEquipe.filter((u) => u.faz_massa);
   if (masseiros.length) {
-    const massaAdminCard = el("div", { class: "card" }, [
-      el("h3", { class: "card-title", text: "🫓 Lançar Produção de Massa Terceirizada (Pago à Parte)" })
-    ]);
     const mFuncSel = el("select", {}, [
       ...masseiros.map((u) =>
         el("option", {
@@ -4138,25 +4558,28 @@ function renderAdminFuncionariosPainel(container) {
       }
     });
 
-    massaAdminCard.append(
-      el("div", { class: "grid-3" }, [
-        formField("Funcionário (Massa)", mFuncSel),
-        formField("Data", mDataInp),
-        formField("Quantidade de Massas", mQtdInp)
-      ]),
-      formField("Observação", mObsInp),
-      btnLancarMassaAdmin
+    container.append(
+      createAdminAccordion({
+        key: "adm-func-massa",
+        title: "🫓 Produção de Massa Terceirizada",
+        subtitle: "Lançar quantidade de massas feitas (pago à parte do salário)",
+        badgeText: formatMoney(totalMassasPendentes),
+        badgeClass: totalMassasPendentes > 0 ? "badge-warning" : "badge-neutral",
+        children: [
+          el("div", { class: "grid-3" }, [
+            formField("Funcionário (Massa)", mFuncSel),
+            formField("Data", mDataInp),
+            formField("Quantidade de Massas", mQtdInp)
+          ]),
+          formField("Observação", mObsInp),
+          btnLancarMassaAdmin
+        ]
+      })
     );
-    container.append(massaAdminCard);
   }
 
-  const gridActions = el("div", { class: "grid-2" });
-
-  const leftCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "💸 Lançar Vale & 🚫 Registrar Falta" })
-  ]);
-
-  const funcSel = el("select", {}, [
+  // 3. Lançar Vale
+  const valeFuncSel = el("select", {}, [
     el("option", { value: "", text: "Selecione o funcionário..." }),
     ...listaEquipe.map((u) => el("option", { value: u.id, text: getUserDisplayName(u) }))
   ]);
@@ -4176,12 +4599,12 @@ function renderAdminFuncionariosPainel(container) {
     text: "Registrar Vale / Adiantamento",
     onClick: async () => {
       const valor = parseMoneyInput(valInp.value);
-      if (!funcSel.value || valor <= 0) {
+      if (!valeFuncSel.value || valor <= 0) {
         showToast("Selecione o funcionário e informe um valor válido.", "error");
         return;
       }
       const { error } = await safeDbInsert("pagamentos_funcionarios", {
-        usuario_id: funcSel.value,
+        usuario_id: valeFuncSel.value,
         tipo_pagamento: "VALE",
         forma_pagamento: meioSel.value,
         valor,
@@ -4202,6 +4625,31 @@ function renderAdminFuncionariosPainel(container) {
     }
   });
 
+  container.append(
+    createAdminAccordion({
+      key: "adm-func-vale",
+      title: "💸 Lançar Vale",
+      subtitle: "Registrar adiantamento em dinheiro, PIX, cartão ou itens consumidos",
+      badgeText: formatMoney(totalVales),
+      badgeClass: totalVales > 0 ? "badge-danger" : "badge-neutral",
+      children: [
+        formField("Funcionário", valeFuncSel, { required: true }),
+        el("div", { class: "grid-3" }, [
+          formField("O que pegou?", meioSel),
+          formField("Valor do Vale (R$)", valInp),
+          formField("Data do Vale", dataInp)
+        ]),
+        formField("Observação do Vale", obsInp),
+        btnLancarVale
+      ]
+    })
+  );
+
+  // 4. Registrar Falta
+  const faltaFuncSel = el("select", {}, [
+    el("option", { value: "", text: "Selecione o funcionário..." }),
+    ...listaEquipe.map((u) => el("option", { value: u.id, text: getUserDisplayName(u) }))
+  ]);
   const faltaDataInp = el("input", { type: "date", value: getLocalDateStr() });
   const faltaJustSel = el("select", {}, [
     el("option", { value: "false", text: "Falta Não Justificada" }),
@@ -4214,12 +4662,12 @@ function renderAdminFuncionariosPainel(container) {
     class: "btn btn-danger btn-block",
     text: "🚫 Registrar Falta do Funcionário",
     onClick: async () => {
-      if (!funcSel.value) {
-        showToast("Selecione o funcionário acima antes de registrar a falta.", "error");
+      if (!faltaFuncSel.value) {
+        showToast("Selecione o funcionário antes de registrar a falta.", "error");
         return;
       }
       const { error } = await safeDbInsert("faltas_funcionarios", {
-        usuario_id: funcSel.value,
+        usuario_id: faltaFuncSel.value,
         data_falta: faltaDataInp.value || getLocalDateStr(),
         justificada: faltaJustSel.value === "true",
         motivo: faltaMotivoInp.value.trim() || null,
@@ -4236,26 +4684,26 @@ function renderAdminFuncionariosPainel(container) {
     }
   });
 
-  leftCard.append(
-    formField("Funcionário", funcSel, { required: true }),
-    el("div", { class: "grid-3" }, [
-      formField("O que pegou?", meioSel),
-      formField("Valor do Vale (R$)", valInp),
-      formField("Data do Vale", dataInp)
-    ]),
-    formField("Observação do Vale", obsInp),
-    btnLancarVale,
-    el("hr", { style: "border:none; border-top:1px solid var(--border); margin:0.9rem 0;" }),
-    el("h4", { style: "margin-bottom:0.5rem;", text: "🚫 Registrar Falta" }),
-    el("div", { class: "grid-2" }, [
-      formField("Data da Falta", faltaDataInp),
-      formField("Tipo de Falta", faltaJustSel)
-    ]),
-    formField("Motivo / Observação da Falta", faltaMotivoInp),
-    btnRegistrarFalta
+  container.append(
+    createAdminAccordion({
+      key: "adm-func-falta",
+      title: "🚫 Registrar Falta",
+      subtitle: "Lançar falta justificada ou não justificada",
+      badgeText: `${state.faltas.length} falta(s)`,
+      badgeClass: state.faltas.length ? "badge-warning" : "badge-neutral",
+      children: [
+        formField("Funcionário", faltaFuncSel, { required: true }),
+        el("div", { class: "grid-2" }, [
+          formField("Data da Falta", faltaDataInp),
+          formField("Tipo de Falta", faltaJustSel)
+        ]),
+        formField("Motivo / Observação da Falta", faltaMotivoInp),
+        btnRegistrarFalta
+      ]
+    })
   );
 
-  const msgCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "💬 Mensagens & Escala de Folgas" })]);
+  // 5. Mensagem
   const destSel = el("select", {}, [
     el("option", { value: "", text: "📢 Aviso Geral (Todos)" }),
     ...state.usuarios.map((u) => el("option", { value: u.id, text: `👤 ${getUserDisplayName(u)} (${u.perfil})` }))
@@ -4302,24 +4750,46 @@ function renderAdminFuncionariosPainel(container) {
         showToast("Selecione um funcionário com telefone WhatsApp cadastrado.", "warning");
         return;
       }
-      const txt = encodeURIComponent(`*PASTELARIA DO TIOZINHO*\n*${tituloMsg.value.trim() || "Aviso"}*\n\n${corpoMsg.value.trim()}`);
+      const txt = encodeURIComponent(`*PASTELARIA DO TIOZINHO*
+*${tituloMsg.value.trim() || "Aviso"}*
+
+${corpoMsg.value.trim()}`);
       window.open(`https://wa.me/${phone}?text=${txt}`, "_blank", "noopener");
     }
   });
 
+  container.append(
+    createAdminAccordion({
+      key: "adm-func-mensagem",
+      title: "💬 Mensagem",
+      subtitle: "Enviar aviso geral ou mensagem individual pelo App ou WhatsApp",
+      children: [
+        formField("Destinatário", destSel),
+        formField("Título da Mensagem", tituloMsg),
+        formField("Mensagem", corpoMsg),
+        el("div", { style: "display:flex; gap:0.5rem; flex-wrap:wrap;" }, [btnSendApp, btnSendWpp])
+      ]
+    })
+  );
+
+  // 6. Escala de Folgas
+  const folgaFuncSel = el("select", {}, [
+    el("option", { value: "", text: "Selecione o funcionário..." }),
+    ...listaEquipe.map((u) => el("option", { value: u.id, text: `${getUserDisplayName(u)} (${u.perfil})` }))
+  ]);
   const folgaDate = el("input", { type: "date" });
   const folgaObs = el("input", { type: "text", placeholder: "Obs. da folga (opcional)" });
   const btnFolga = el("button", {
     type: "button",
-    class: "btn btn-info btn-sm",
-    text: "Salvar Folga",
+    class: "btn btn-info btn-block",
+    text: "✓ Salvar Folga",
     onClick: async () => {
-      if (!destSel.value || !folgaDate.value) {
-        showToast("Escolha o funcionário no seletor acima e a data da folga.", "error");
+      if (!folgaFuncSel.value || !folgaDate.value) {
+        showToast("Escolha o funcionário e a data da folga.", "error");
         return;
       }
       const { error } = await safeDbInsert("escalas_folga", {
-        usuario_id: destSel.value,
+        usuario_id: folgaFuncSel.value,
         data_folga: folgaDate.value,
         observacao: folgaObs.value.trim() || null,
         criado_por: state.profile.id
@@ -4335,28 +4805,43 @@ function renderAdminFuncionariosPainel(container) {
     }
   });
 
-  msgCard.append(
-    formField("Funcionário / Destinatário", destSel),
-    formField("Título da Mensagem", tituloMsg),
-    formField("Mensagem", corpoMsg),
-    el("div", { style: "display:flex; gap:0.5rem; flex-wrap:wrap; margin-bottom:0.75rem;" }, [btnSendApp, btnSendWpp]),
-    el("hr", { style: "border:none; border-top:1px solid var(--border); margin:0.65rem 0;" }),
-    el("div", { class: "grid-2" }, [
-      formField("Data da Folga", folgaDate),
-      formField("Obs. Folga", folgaObs)
-    ]),
-    btnFolga
+  const proximasFolgasItems = state.escalas.slice(0, 8).map((esc) =>
+    el("div", { class: "item-row" }, [
+      el("div", { class: "item-top" }, [
+        el("strong", { text: `${getUserDisplayName(userMap[esc.usuario_id], "Funcionário")} — ${formatDateBR(esc.data_folga)}` }),
+        esc.observacao ? el("span", { class: "badge badge-info", text: esc.observacao }) : null
+      ])
+    ])
   );
 
-  gridActions.append(leftCard, msgCard);
-  container.append(gridActions);
+  container.append(
+    createAdminAccordion({
+      key: "adm-func-folgas",
+      title: "📅 Escala de Folgas",
+      subtitle: "Agendar folgas e visualizar próximas folgas cadastradas",
+      badgeText: `${state.escalas.length} folga(s)`,
+      badgeClass: "badge-info",
+      children: [
+        formField("Funcionário", folgaFuncSel, { required: true }),
+        el("div", { class: "grid-2" }, [
+          formField("Data da Folga", folgaDate, { required: true }),
+          formField("Obs. Folga", folgaObs)
+        ]),
+        btnFolga,
+        proximasFolgasItems.length
+          ? el("div", { style: "margin-top:0.85rem;" }, [
+              el("div", { class: "page-subtitle", style: "font-weight:700; margin-bottom:0.4rem;", text: "Folgas Registradas:" }),
+              ...proximasFolgasItems
+            ])
+          : null
+      ]
+    })
+  );
 
-  // Últimos registros de ponto (Entrada e Saída)
-  const pontoCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "📸 Últimos Registros de Ponto (Entrada e Saída)" })
-  ]);
+  // 7. Últimos Registros de Ponto
+  const pontoChildren = [];
   if (!state.registrosPonto.length) {
-    pontoCard.append(el("p", { class: "page-subtitle", text: "Nenhum registro de ponto enviado ainda." }));
+    pontoChildren.push(el("p", { class: "page-subtitle", text: "Nenhum registro de ponto enviado ainda." }));
   } else {
     for (const r of state.registrosPonto.slice(0, 20)) {
       const nomeFunc = getUserDisplayName(userMap[r.usuario_id], "Funcionário");
@@ -4371,7 +4856,7 @@ function renderAdminFuncionariosPainel(container) {
           })
         : null;
 
-      pontoCard.append(
+      pontoChildren.push(
         el("div", { class: "item-row" }, [
           el("div", { class: "item-top" }, [
             el("div", { style: "display:flex; gap:0.75rem; align-items:center;" }, [
@@ -4396,48 +4881,35 @@ function renderAdminFuncionariosPainel(container) {
       );
     }
   }
-  container.append(pontoCard);
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-func-ponto",
+      title: "📸 Últimos Registros de Ponto",
+      subtitle: "Entradas e saídas com foto e localização GPS",
+      badgeText: `${state.registrosPonto.length} registro(s)`,
+      badgeClass: "badge-info",
+      children: pontoChildren
+    })
+  );
 }
 
-// ==================== ABA ADMIN: PRODUTOS (EMOJI POR SUBGRUPO + FORNECEDOR CONDICIONAL) ====================
+// ==================== ABA ADMIN: PRODUTOS (SUBGRUPOS FIXOS + EDITAR ITEM + CATEGORIA_ID) ====================
 function renderAdminProdutos(container) {
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "Produtos e Subgrupos" }),
-        el("p", { class: "page-subtitle", text: "Cada subgrupo possui seu emoji automático e opções de fornecedor só ficam ativas quando habilitadas" })
+        el("p", { class: "page-subtitle", text: "Clique em cada seção abaixo para cadastrar ou consultar produtos" })
       ])
     ])
   );
 
-  const formCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Novo Produto" })]);
   const nomeInp = el("input", { type: "text", placeholder: "Ex: Pastel de Carne, Detergente, Copo 300ml" });
 
   const subSel = el("select", {}, [
-    ...getAllSubgrupos().map((s) => el("option", { value: s, text: `${getSubgrupoEmoji(s)} ${s}` })),
-    el("option", { value: "__NOVA__", text: "+ Criar novo subgrupo..." })
+    ...FIXED_SUBGRUPOS.map((s) => el("option", { value: s, text: `${getSubgrupoEmoji(s)} ${s}` }))
   ]);
-  const novaSubInp = el("input", { type: "text", placeholder: "Digite o nome do novo subgrupo" });
-  const novaSubWrap = formField("Nome do Novo Subgrupo", novaSubInp, { required: true });
-  novaSubWrap.classList.add("hidden");
-
-  const subEmojiPreview = el("small", {
-    class: "page-subtitle",
-    style: "display:block; margin-top:0.2rem;",
-    text: `Emoji do subgrupo: ${getSubgrupoEmoji(subSel.value)}`
-  });
-
-  const syncSubgrupoEmojiPreview = () => {
-    const subName = subSel.value === "__NOVA__" ? novaSubInp.value.trim() : subSel.value;
-    subEmojiPreview.textContent = `Emoji do subgrupo: ${getSubgrupoEmoji(subName)}`;
-  };
-
-  subSel.addEventListener("change", () => {
-    novaSubWrap.classList.toggle("hidden", subSel.value !== "__NOVA__");
-    if (subSel.value === "__NOVA__") novaSubInp.focus();
-    syncSubgrupoEmojiPreview();
-  });
-  novaSubInp.addEventListener("input", syncSubgrupoEmojiPreview);
 
   const unInp = el("input", { type: "text", value: "un", placeholder: "un, kg, L, pct" });
   const minInp = el("input", { type: "number", step: "any", min: "0", value: "5" });
@@ -4517,25 +4989,17 @@ function renderAdminProdutos(container) {
         return;
       }
 
-      let subgrupoFinal = subSel.value;
-      if (subgrupoFinal === "__NOVA__") {
-        subgrupoFinal = novaSubInp.value.trim();
-        if (!subgrupoFinal) {
-          showToast("Digite o nome do novo subgrupo.", "error");
-          novaSubInp.focus();
-          return;
-        }
-        await safeDbInsert("categorias", { nome: subgrupoFinal, ativo: true });
-      }
-
+      const subgrupoFinal = normalizeSubgrupo(subSel.value);
+      const categoriaId = await resolveCategoriaIdForSubgrupo(subgrupoFinal);
       const emojiAuto = getSubgrupoEmoji(subgrupoFinal);
       const hasForn = temFornecedorChk.checked;
 
       const { error } = await safeDbInsert("produtos", {
         nome: nomeInp.value.trim(),
         emoji: emojiAuto,
-        subgrupo: subgrupoFinal || "Pastel",
-        categoria_nome: subgrupoFinal || "Pastel",
+        subgrupo: subgrupoFinal,
+        categoria_nome: subgrupoFinal,
+        ...(categoriaId ? { categoria_id: categoriaId } : {}),
         unidade: unInp.value.trim() || "un",
         limite_minimo: Number(minInp.value || 0),
         quantidade_atual: Number(qtdInp.value || 0),
@@ -4551,73 +5015,92 @@ function renderAdminProdutos(container) {
       }
 
       nomeInp.value = "";
-      novaSubInp.value = "";
       qtdInp.value = "0";
       precoPadraoInp.value = "";
       temFornecedorChk.checked = false;
       syncFornecedorControls();
-      syncSubgrupoEmojiPreview();
       showToast("Produto cadastrado!", "success");
       await loadAllData();
       renderMain();
     }
   });
 
-  const subGroup = formField("Subgrupo", subSel, { required: true });
-  subGroup.append(subEmojiPreview);
-
-  formCard.append(
-    el("div", { class: "grid-2" }, [
-      formField("Nome do Produto", nomeInp, { required: true }),
-      subGroup
-    ]),
-    novaSubWrap,
-    el("div", { class: "grid-3" }, [
-      formField("Unidade", unInp, { helpText: "un, kg, L, pct..." }),
-      formField("Limite Mínimo", minInp),
-      formField("Quantidade Inicial", qtdInp)
-    ]),
-    temFornToggleBox,
-    fornFieldsRow,
-    btnSave
+  container.append(
+    createAdminAccordion({
+      key: "adm-prod-novo",
+      title: "+ Novo Produto",
+      subtitle: "Cadastrar item no estoque com subgrupo e fornecedor opcional",
+      children: [
+        el("div", { class: "grid-2" }, [
+          formField("Nome do Produto", nomeInp, { required: true }),
+          formField("Subgrupo", subSel, { required: true })
+        ]),
+        el("div", { class: "grid-3" }, [
+          formField("Unidade", unInp, { helpText: "un, kg, L, pct..." }),
+          formField("Limite Mínimo", minInp),
+          formField("Quantidade Inicial", qtdInp)
+        ]),
+        temFornToggleBox,
+        fornFieldsRow,
+        btnSave
+      ]
+    })
   );
-  container.append(formCard);
 
-  buildFilterBar(container, { showSort: true, defaultSort: "alfabetica" });
+  const prodListWrap = el("div", {});
+  buildFilterBar(prodListWrap, { showSort: true, defaultSort: "alfabetica" });
 
   const list = getFilteredProdutos();
   if (!list.length) {
-    container.append(el("div", { class: "card", text: "Nenhum produto encontrado." }));
-    return;
-  }
+    prodListWrap.append(el("p", { class: "page-subtitle", text: "Nenhum produto encontrado." }));
+  } else {
+    for (const p of list) {
+      const sub = getSubgrupo(p);
+      const btnEditProd = el("button", {
+        type: "button",
+        class: "btn btn-outline btn-sm",
+        title: `Editar ${p.nome}`,
+        text: "✏️ Editar",
+        onClick: () => abrirModalEditarProduto(p)
+      });
+      const btnDelProd = el("button", {
+        type: "button",
+        class: "btn btn-danger btn-sm",
+        text: "Excluir",
+        onClick: () => excluirProduto(p)
+      });
 
-  for (const p of list) {
-    const sub = getSubgrupo(p);
-    const btnDelProd = el("button", {
-      type: "button",
-      class: "btn btn-danger btn-sm",
-      text: "Excluir",
-      onClick: () => excluirProduto(p)
-    });
-
-    container.append(
-      el("div", { class: `item-row ${isLowStock(p) ? "alert-low" : ""}` }, [
-        el("div", { class: "item-top" }, [
-          el("div", {}, [
-            el("strong", { text: getProdutoLabelWithEmoji(p) }),
-            el("div", {
-              class: "page-subtitle",
-              text: `Saldo: ${p.quantidade_atual ?? 0} ${p.unidade || "un"} • Mínimo: ${p.limite_minimo ?? 0}${Number(p.preco_padrao || 0) > 0 ? ` • Preço: ${formatMoney(p.preco_padrao)}` : ""}`
-            })
-          ]),
-          el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
-            el("span", { class: "badge badge-info", text: `${getSubgrupoEmoji(sub)} ${sub}` }),
-            btnDelProd
+      prodListWrap.append(
+        el("div", { class: `item-row ${isLowStock(p) ? "alert-low" : ""}` }, [
+          el("div", { class: "item-top" }, [
+            el("div", {}, [
+              el("strong", { text: getProdutoLabelWithEmoji(p) }),
+              el("div", {
+                class: "page-subtitle",
+                text: `Saldo: ${p.quantidade_atual ?? 0} ${p.unidade || "un"} • Mínimo: ${p.limite_minimo ?? 0}${Number(p.preco_padrao || 0) > 0 ? ` • Preço: ${formatMoney(p.preco_padrao)}` : ""}`
+              })
+            ]),
+            el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
+              el("span", { class: "badge badge-info", text: `${getSubgrupoEmoji(sub)} ${sub}` }),
+              btnEditProd,
+              btnDelProd
+            ])
           ])
         ])
-      ])
-    );
+      );
+    }
   }
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-prod-lista",
+      title: "📦 Produtos Cadastrados",
+      subtitle: "Filtrar, editar saldos/limites ou excluir produtos",
+      badgeText: `${list.length} item(ns)`,
+      badgeClass: "badge-info",
+      children: [prodListWrap]
+    })
+  );
 }
 
 // ==================== ABA ADMIN: FINANCEIRO, GRÁFICOS, PERÍODO & DÍVIDAS ====================
@@ -4750,10 +5233,6 @@ async function registrarEntradaCartaoDireta({ valor, dataRef, observacao }) {
 }
 
 function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldoCartao) {
-  const entryCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "➕ Adicionar Entrada por Cartão" })
-  ]);
-
   const valCartaoInp = createMoneyInput({ placeholder: "1.000,00" });
   const dtCartaoInp = el("input", { type: "date", value: getLocalDateStr() });
   const obsCartaoInp = el("input", { type: "text", placeholder: "Observação (ex: Vendas na maquininha)" });
@@ -4781,15 +5260,6 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
     }
   });
 
-  entryCard.append(
-    el("div", { class: "grid-2" }, [
-      formField("Valor de Entrada (R$)", valCartaoInp, { required: true }),
-      formField("Data", dtCartaoInp)
-    ]),
-    formField("Observação", obsCartaoInp),
-    btnAddCartao
-  );
-
   const infoCards = el("div", { class: "stats-grid" }, [
     el("div", { class: "stat-box" }, [
       el("div", { class: "stat-label", text: "Entrada (Cartão)" }),
@@ -4810,14 +5280,10 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
   ]);
 
   const canvasEl = el("canvas", { id: "chart-cartao-pizza", style: "max-height: 290px;" });
-  const chartCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "🥧 Gráfico em Pizza — Cartão (Entrada, Saída e Saldo)" }),
-    canvasEl
-  ]);
 
-  container.append(entryCard, infoCards, chartCard);
-
-  if (typeof window.Chart === "function") {
+  const renderCartaoChart = () => {
+    if (typeof window.Chart !== "function") return;
+    state.charts.cartaoChart?.destroy?.();
     state.charts.cartaoChart = new window.Chart(canvasEl.getContext("2d"), {
       type: "pie",
       data: {
@@ -4834,16 +5300,16 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
         maintainAspectRatio: false
       }
     });
-  }
+  };
 
   const cartaoMovs = allMovs.filter((m) => m.metodo === "cartao");
-  const movCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "Extrato em Cartão" })]);
+  const movItems = [];
   if (!cartaoMovs.length) {
-    movCard.append(el("p", { class: "page-subtitle", text: "Nenhum lançamento em Cartão no período selecionado." }));
+    movItems.push(el("p", { class: "page-subtitle", text: "Nenhum lançamento em Cartão no período selecionado." }));
   } else {
     for (const mv of cartaoMovs) {
       const isIn = mv.tipo === "ENTRADA";
-      movCard.append(
+      movItems.push(
         el("div", { class: "item-row" }, [
           el("div", { class: "item-top" }, [
             el("div", {}, [
@@ -4859,13 +5325,48 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
       );
     }
   }
-  container.append(movCard);
+
+  container.append(
+    infoCards,
+    createAdminAccordion({
+      key: "adm-fin-cartao-add",
+      title: "➕ Adicionar Entrada por Cartão",
+      subtitle: "Registrar vendas diretas recebidas na maquininha",
+      children: [
+        el("div", { class: "grid-2" }, [
+          formField("Valor de Entrada (R$)", valCartaoInp, { required: true }),
+          formField("Data", dtCartaoInp)
+        ]),
+        formField("Observação", obsCartaoInp),
+        btnAddCartao
+      ]
+    }),
+    createAdminAccordion({
+      key: "adm-fin-cartao-chart",
+      title: "🥧 Gráfico em Pizza — Cartão (Entrada, Saída e Saldo)",
+      subtitle: "Visualização proporcional das movimentações no cartão",
+      onToggle: (open) => {
+        if (open) renderCartaoChart();
+      },
+      children: [canvasEl]
+    }),
+    createAdminAccordion({
+      key: "adm-fin-cartao-extrato",
+      title: "💳 Extrato em Cartão",
+      subtitle: "Entradas e saídas filtradas pelo período",
+      badgeText: `${cartaoMovs.length} lançamento(s)`,
+      badgeClass: "badge-info",
+      children: movItems
+    })
+  );
+
+  if (state.adminOpenPanels["adm-fin-cartao-chart"]) {
+    renderCartaoChart();
+  }
 }
 
 function renderAdminDividasSection(container) {
-  const formCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "📌 Cadastrar Dívida / Obrigação" })
-  ]);
+  const { dividaDiasAntes } = state.alertPrefs;
 
   const titInp = el("input", { type: "text", placeholder: "Ex: IPVA Moto, IPTU Loja, 13º Funcionário, Fatura Cartão" });
   const valTotInp = createMoneyInput({ placeholder: "0,00" });
@@ -4928,33 +5429,38 @@ function renderAdminDividasSection(container) {
     }
   });
 
-  formCard.append(
-    el("div", { class: "grid-3" }, [
-      formField("Descrição da Dívida", titInp, { required: true }),
-      formField("Valor Total (R$)", valTotInp, { required: true }),
-      formField("Já Pago (R$)", valPagoInp)
-    ]),
-    el("div", { class: "grid-3" }, [
-      formField("Data de Pagamento", dtVencInp, { required: true }),
-      formField("Frequência", recSel),
-      formField("Status", statusSel)
-    ]),
-    formField("Observação", obsInp),
-    btnSalvarDivida
+  container.append(
+    createAdminAccordion({
+      key: "adm-fin-divida-nova",
+      title: "📌 Cadastrar Dívida / Obrigação",
+      subtitle: `Alerta configurado para ${dividaDiasAntes} dia(s) antes do vencimento`,
+      children: [
+        el("div", { class: "grid-3" }, [
+          formField("Descrição da Dívida", titInp, { required: true }),
+          formField("Valor Total (R$)", valTotInp, { required: true }),
+          formField("Já Pago (R$)", valPagoInp)
+        ]),
+        el("div", { class: "grid-3" }, [
+          formField("Data de Pagamento", dtVencInp, { required: true }),
+          formField("Frequência", recSel),
+          formField("Status", statusSel)
+        ]),
+        formField("Observação", obsInp),
+        btnSalvarDivida
+      ]
+    })
   );
-  container.append(formCard);
 
-  const listCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "📋 Dívidas e Obrigações Cadastradas" })
-  ]);
-
+  const listItems = [];
   if (!state.dividasAdmin.length) {
-    listCard.append(el("p", { class: "page-subtitle", text: "Nenhuma dívida cadastrada ainda." }));
+    listItems.push(el("p", { class: "page-subtitle", text: "Nenhuma dívida cadastrada ainda." }));
   } else {
     for (const d of state.dividasAdmin) {
       const tot = Number(d.valor_total || 0);
       const pago = Number(d.valor_pago || 0);
       const restante = Math.max(tot - pago, 0);
+      const dias = daysUntilDate(d.data_vencimento);
+      const alertaPrazo = d.status !== "PAGO" && dias !== null && dias <= dividaDiasAntes;
       const badgeClass = d.status === "PAGO" ? "badge-success" : d.status === "PARCIAL" ? "badge-warning" : "badge-danger";
       const statusLabel = d.status === "PAGO" ? "Pago" : d.status === "PARCIAL" ? "Pagamento Parcial" : "Não Pago";
 
@@ -5022,7 +5528,7 @@ function renderAdminDividasSection(container) {
         }
       });
 
-      listCard.append(
+      listItems.push(
         el("div", { class: `item-row ${d.status !== "PAGO" ? "alert-low" : ""}` }, [
           el("div", { class: "item-top" }, [
             el("div", {}, [
@@ -5033,6 +5539,7 @@ function renderAdminDividasSection(container) {
               })
             ]),
             el("div", { style: "display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;" }, [
+              alertaPrazo ? el("span", { class: "badge badge-warning", text: dias <= 0 ? "Vence hoje/atrasado!" : `Vence em ${dias}d` }) : null,
               el("span", { class: `badge ${badgeClass}`, text: statusLabel }),
               d.status !== "PAGO" ? btnAbaterDiv : null,
               btnDelDiv
@@ -5043,7 +5550,17 @@ function renderAdminDividasSection(container) {
     }
   }
 
-  container.append(listCard);
+  const emAbertoCount = state.dividasAdmin.filter((d) => d.status !== "PAGO").length;
+  container.append(
+    createAdminAccordion({
+      key: "adm-fin-dividas-lista",
+      title: "📋 Dívidas e Obrigações Cadastradas",
+      subtitle: "Gerenciar pagamentos parciais, quitações e recorrências",
+      badgeText: `${emAbertoCount} em aberto`,
+      badgeClass: emAbertoCount ? "badge-danger" : "badge-success",
+      children: listItems
+    })
+  );
 }
 
 function renderAdminFinanceiro(container) {
@@ -5089,14 +5606,11 @@ function renderAdminFinanceiro(container) {
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "💰 Financeiro, Caixa, Gráficos & Dívidas" }),
-        el("p", { class: "page-subtitle", text: "Filtre por data ou período específico para acompanhar entradas, saídas detalhadas e dívidas" })
+        el("p", { class: "page-subtitle", text: "Clique nas seções abaixo para abrir filtros, gráficos, lançamentos e extratos" })
       ])
     ])
   );
 
-  const periodCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "📅 Filtrar por Data ou Período Específico" })
-  ]);
   const fIniInp = el("input", {
     type: "date",
     value: state.filters.finDataIni,
@@ -5148,14 +5662,26 @@ function renderAdminFinanceiro(container) {
     }
   });
 
-  periodCard.append(
-    el("div", { class: "grid-2" }, [
-      formField("Data Inicial", fIniInp),
-      formField("Data Final", fFimInp)
-    ]),
-    el("div", { style: "display:flex; gap:0.45rem; flex-wrap:wrap;" }, [btnHoje, btnMesAtual, btnLimparPeriodo])
+  const periodoBadge = state.filters.finDataIni || state.filters.finDataFim
+    ? `${state.filters.finDataIni ? formatDateBR(state.filters.finDataIni) : "..."} até ${state.filters.finDataFim ? formatDateBR(state.filters.finDataFim) : "..."}`
+    : "Todo o Período";
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-fin-periodo",
+      title: "📅 Filtrar por Data ou Período Específico",
+      subtitle: "Selecione datas personalizadas ou atalhos rápidos",
+      badgeText: periodoBadge,
+      badgeClass: "badge-info",
+      children: [
+        el("div", { class: "grid-2" }, [
+          formField("Data Inicial", fIniInp),
+          formField("Data Final", fFimInp)
+        ]),
+        el("div", { style: "display:flex; gap:0.45rem; flex-wrap:wrap;" }, [btnHoje, btnMesAtual, btnLimparPeriodo])
+      ]
+    })
   );
-  container.append(periodCard);
 
   const moneyTabs = [
     { id: "resumo", label: "📊 Resumo & Gráficos" },
@@ -5184,11 +5710,6 @@ function renderAdminFinanceiro(container) {
 
   if (state.financeSubTab === "caixa") {
     const hoje = getLocalDateStr();
-    const caixaCard = el("div", { class: "card" }, [
-      el("h3", { class: "card-title", text: "🧾 Fechamento de Caixa (Por Dia ou Período)" }),
-      el("p", { class: "page-subtitle", style: "margin-bottom:0.65rem;", text: "Para um único dia, deixe a Data Inicial e Data Final iguais." })
-    ]);
-
     const dtIni = el("input", { type: "date", value: hoje });
     const dtFim = el("input", { type: "date", value: hoje });
     const inDinheiro = createMoneyInput({ placeholder: "0,00" });
@@ -5235,29 +5756,10 @@ function renderAdminFinanceiro(container) {
       }
     });
 
-    caixaCard.append(
-      el("div", { class: "grid-2" }, [
-        formField("Data Inicial", dtIni),
-        formField("Data Final", dtFim)
-      ]),
-      el("div", { class: "grid-3" }, [
-        formField("💵 Entrou em Dinheiro (R$)", inDinheiro),
-        formField("💳 Entrou em Cartão (R$)", inCartao),
-        formField("⚡ Entrou em PIX (R$)", inPix)
-      ]),
-      formField("Observação (opcional)", inObs),
-      btnSalvarCaixa
-    );
-    container.append(caixaCard);
-
     const canvasCaixa = el("canvas", { id: "chart-caixa-meios", style: "max-height:260px;" });
-    const chartCaixaCard = el("div", { class: "card" }, [
-      el("h3", { class: "card-title", text: "📊 Gráfico — Entradas por Meio de Pagamento" }),
-      canvasCaixa
-    ]);
-    container.append(chartCaixaCard);
-
-    if (typeof window.Chart === "function") {
+    const renderCaixaChart = () => {
+      if (typeof window.Chart !== "function") return;
+      state.charts.caixaMeios?.destroy?.();
       state.charts.caixaMeios = new window.Chart(canvasCaixa.getContext("2d"), {
         type: "bar",
         data: {
@@ -5272,14 +5774,12 @@ function renderAdminFinanceiro(container) {
         },
         options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
       });
-    }
+    };
 
-    const histCaixaCard = el("div", { class: "card" }, [
-      el("h3", { class: "card-title", text: "📅 Fechamentos de Caixa Registrados" })
-    ]);
     const fcFiltrados = state.fechamentosCaixa.filter((fc) => isDateInFilterRange(fc.data_fim || fc.data_inicio));
+    const histItems = [];
     if (!fcFiltrados.length) {
-      histCaixaCard.append(el("p", { class: "page-subtitle", text: "Nenhum fechamento no período." }));
+      histItems.push(el("p", { class: "page-subtitle", text: "Nenhum fechamento no período." }));
     } else {
       for (const fc of fcFiltrados) {
         const totalDia = Number(fc.valor_dinheiro || 0) + Number(fc.valor_cartao || 0) + Number(fc.valor_pix || 0);
@@ -5287,7 +5787,7 @@ function renderAdminFinanceiro(container) {
           ? formatDateBR(fc.data_inicio)
           : `${formatDateBR(fc.data_inicio)} até ${formatDateBR(fc.data_fim)}`;
 
-        histCaixaCard.append(
+        histItems.push(
           el("div", { class: "item-row" }, [
             el("div", { class: "item-top" }, [
               el("div", {}, [
@@ -5303,7 +5803,48 @@ function renderAdminFinanceiro(container) {
         );
       }
     }
-    container.append(histCaixaCard);
+
+    container.append(
+      createAdminAccordion({
+        key: "adm-fin-caixa-novo",
+        title: "🧾 Registrar Fechamento de Caixa (Por Dia ou Período)",
+        subtitle: "Para um único dia, deixe a Data Inicial e Data Final iguais",
+        children: [
+          el("div", { class: "grid-2" }, [
+            formField("Data Inicial", dtIni),
+            formField("Data Final", dtFim)
+          ]),
+          el("div", { class: "grid-3" }, [
+            formField("💵 Entrou em Dinheiro (R$)", inDinheiro),
+            formField("💳 Entrou em Cartão (R$)", inCartao),
+            formField("⚡ Entrou em PIX (R$)", inPix)
+          ]),
+          formField("Observação (opcional)", inObs),
+          btnSalvarCaixa
+        ]
+      }),
+      createAdminAccordion({
+        key: "adm-fin-caixa-chart",
+        title: "📊 Gráfico — Entradas por Meio de Pagamento",
+        subtitle: "Comparativo visual entre Dinheiro, Cartão e PIX",
+        onToggle: (open) => {
+          if (open) renderCaixaChart();
+        },
+        children: [canvasCaixa]
+      }),
+      createAdminAccordion({
+        key: "adm-fin-caixa-hist",
+        title: "📅 Fechamentos de Caixa Registrados",
+        subtitle: "Histórico de fechamentos no período selecionado",
+        badgeText: `${fcFiltrados.length} registro(s)`,
+        badgeClass: "badge-success",
+        children: histItems
+      })
+    );
+
+    if (state.adminOpenPanels["adm-fin-caixa-chart"]) {
+      renderCaixaChart();
+    }
   } else if (state.financeSubTab === "resumo") {
     container.append(
       el("div", { class: "stats-grid" }, [
@@ -5311,31 +5852,15 @@ function renderAdminFinanceiro(container) {
         el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total de Saídas" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalSaidas) })]),
         el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saldo Líquido" }), el("div", { class: "stat-value", text: formatMoney(totalEntradas - totalSaidas) })]),
         el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Quanto Está Devendo (Forn. + Dívidas)" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalDividaForn + totalDividasGeraisAbertas) })])
-      ]),
-      el("div", { class: "stats-grid" }, [
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saída: Pagamento Funcionários" }), el("div", { class: "stat-value", text: formatMoney(saidaFuncionarios) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saída: Pagamento Fornecedores" }), el("div", { class: "stat-value", text: formatMoney(saidaFornecedores) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saída: Compras de Mercado" }), el("div", { class: "stat-value", text: formatMoney(saidaMercado) })])
       ])
     );
 
-    const chartsGrid = el("div", { class: "grid-2" });
     const canvasSaidas = el("canvas", { id: "chart-saidas-cat", style: "max-height:270px;" });
     const canvasMeios = el("canvas", { id: "chart-meios-comp", style: "max-height:270px;" });
 
-    chartsGrid.append(
-      el("div", { class: "card" }, [
-        el("h3", { class: "card-title", text: "🍩 Divisão das Saídas" }),
-        canvasSaidas
-      ]),
-      el("div", { class: "card" }, [
-        el("h3", { class: "card-title", text: "📊 Entradas × Saídas por Meio" }),
-        canvasMeios
-      ])
-    );
-    container.append(chartsGrid);
-
-    if (typeof window.Chart === "function") {
+    const renderSaidasChart = () => {
+      if (typeof window.Chart !== "function") return;
+      state.charts.saidasCat?.destroy?.();
       state.charts.saidasCat = new window.Chart(canvasSaidas.getContext("2d"), {
         type: "doughnut",
         data: {
@@ -5349,7 +5874,11 @@ function renderAdminFinanceiro(container) {
         },
         options: { responsive: true, maintainAspectRatio: false }
       });
+    };
 
+    const renderMeiosChart = () => {
+      if (typeof window.Chart !== "function") return;
+      state.charts.meiosComp?.destroy?.();
       state.charts.meiosComp = new window.Chart(canvasMeios.getContext("2d"), {
         type: "bar",
         data: {
@@ -5361,7 +5890,45 @@ function renderAdminFinanceiro(container) {
         },
         options: { responsive: true, maintainAspectRatio: false }
       });
-    }
+    };
+
+    container.append(
+      createAdminAccordion({
+        key: "adm-fin-resumo-detalhes",
+        title: "📋 Detalhamento das Saídas por Categoria",
+        subtitle: "Funcionários, fornecedores e compras de mercado",
+        badgeText: formatMoney(totalSaidas),
+        badgeClass: "badge-danger",
+        children: [
+          el("div", { class: "stats-grid", style: "margin-bottom:0;" }, [
+            el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saída: Pagamento Funcionários" }), el("div", { class: "stat-value", text: formatMoney(saidaFuncionarios) })]),
+            el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saída: Pagamento Fornecedores" }), el("div", { class: "stat-value", text: formatMoney(saidaFornecedores) })]),
+            el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saída: Compras de Mercado" }), el("div", { class: "stat-value", text: formatMoney(saidaMercado) })])
+          ])
+        ]
+      }),
+      createAdminAccordion({
+        key: "adm-fin-resumo-chart-saidas",
+        title: "🍩 Gráfico — Divisão das Saídas",
+        subtitle: "Proporção de gastos entre equipe, fornecedores e mercado",
+        onToggle: (open) => {
+          if (open) renderSaidasChart();
+        },
+        children: [canvasSaidas]
+      }),
+      createAdminAccordion({
+        key: "adm-fin-resumo-chart-meios",
+        title: "📊 Gráfico — Entradas × Saídas por Meio",
+        subtitle: "Comparativo por Dinheiro, Cartão e PIX",
+        onToggle: (open) => {
+          if (open) renderMeiosChart();
+        },
+        children: [canvasMeios]
+      })
+    );
+
+    if (state.adminOpenPanels["adm-fin-resumo-chart-saidas"]) renderSaidasChart();
+    if (state.adminOpenPanels["adm-fin-resumo-chart-meios"]) renderMeiosChart();
   } else if (state.financeSubTab === "cartao") {
     renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldoCartao);
   } else if (state.financeSubTab === "dividas") {
@@ -5381,14 +5948,9 @@ function renderAdminFinanceiro(container) {
     );
 
     const canvasMethod = el("canvas", { id: "chart-method-detail", style: "max-height:250px;" });
-    container.append(
-      el("div", { class: "card" }, [
-        el("h3", { class: "card-title", text: `📈 Gráfico — ${tabNames[state.financeSubTab]} (Entradas, Saídas e Saldo)` }),
-        canvasMethod
-      ])
-    );
-
-    if (typeof window.Chart === "function") {
+    const renderMethodChart = () => {
+      if (typeof window.Chart !== "function") return;
+      state.charts.methodDetail?.destroy?.();
       state.charts.methodDetail = new window.Chart(canvasMethod.getContext("2d"), {
         type: "bar",
         data: {
@@ -5402,18 +5964,15 @@ function renderAdminFinanceiro(container) {
         },
         options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
       });
-    }
+    };
 
-    const movCard = el("div", { class: "card" }, [
-      el("h3", { class: "card-title", text: `Extrato em ${tabNames[state.financeSubTab]}` })
-    ]);
-
+    const movItems = [];
     if (!filteredMovs.length) {
-      movCard.append(el("p", { class: "page-subtitle", text: `Nenhum lançamento em ${tabNames[state.financeSubTab]} no período.` }));
+      movItems.push(el("p", { class: "page-subtitle", text: `Nenhum lançamento em ${tabNames[state.financeSubTab]} no período.` }));
     } else {
       for (const mv of filteredMovs) {
         const isIn = mv.tipo === "ENTRADA";
-        movCard.append(
+        movItems.push(
           el("div", { class: "item-row" }, [
             el("div", { class: "item-top" }, [
               el("div", {}, [
@@ -5429,225 +5988,453 @@ function renderAdminFinanceiro(container) {
         );
       }
     }
-    container.append(movCard);
+
+    container.append(
+      createAdminAccordion({
+        key: `adm-fin-${state.financeSubTab}-chart`,
+        title: `📈 Gráfico — ${tabNames[state.financeSubTab]} (Entradas, Saídas e Saldo)`,
+        subtitle: "Resumo gráfico das movimentações",
+        onToggle: (open) => {
+          if (open) renderMethodChart();
+        },
+        children: [canvasMethod]
+      }),
+      createAdminAccordion({
+        key: `adm-fin-${state.financeSubTab}-extrato`,
+        title: `📄 Extrato em ${tabNames[state.financeSubTab]}`,
+        subtitle: "Todos os lançamentos do período selecionado",
+        badgeText: `${filteredMovs.length} lançamento(s)`,
+        badgeClass: "badge-info",
+        children: movItems
+      })
+    );
+
+    if (state.adminOpenPanels[`adm-fin-${state.financeSubTab}-chart`]) {
+      renderMethodChart();
+    }
   }
 }
 
-// ==================== ABA ADMIN: CONFIG ====================
+// ==================== ABA ADMIN: CONFIGURAÇÕES (ALERTAS DE FORNECEDOR & DÍVIDAS + USUÁRIOS) ====================
 function renderAdminConfig(container) {
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "⚙️ Configurações, Equipe e Conta" }),
-        el("p", { class: "page-subtitle", text: "Cadastro de funcionários/equipe, função terceirizada de massa, regras de pagamento e prazos" })
-      ]),
-      el("button", {
-        type: "button",
-        class: "btn btn-outline btn-sm",
-        text: "👤 Alterar Minha Conta / Senha",
-        onClick: () => {
-          state.activeTab = "minha_conta";
-          renderNav();
-          renderMain();
-        }
-      })
+        el("h2", { class: "page-title", text: "Configurações e Equipe" }),
+        el("p", { class: "page-subtitle", text: "Clique em cada seção abaixo para configurar alertas, regras, equipe, mercados ou pagamentos" })
+      ])
     ])
   );
 
-  const cadCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "➕ Cadastrar Funcionário / Membro da Equipe" })
-  ]);
-  const nomeInp = el("input", { type: "text", placeholder: "Nome completo ou apelido" });
-  const userInp = el("input", { type: "text", placeholder: "Usuário de login (ex: cecilia, joao)" });
-  const passInp = el("input", { type: "password", placeholder: "Senha do Usuário (mín. 6 caracteres)", autocomplete: "new-password" });
+  // 0. Personalização de Notificações de Fornecedor e Dívidas
+  const fornDiasInp = el("input", {
+    type: "number",
+    min: "0",
+    max: "60",
+    value: String(state.alertPrefs.fornecedorDiasAntes ?? 3)
+  });
+
+  const divDiasInp = el("input", {
+    type: "number",
+    min: "0",
+    max: "60",
+    value: String(state.alertPrefs.dividaDiasAntes ?? 3)
+  });
+
+  const btnSaveAlerts = el("button", {
+    type: "button",
+    class: "btn btn-primary",
+    text: "Salvar Preferências de Alerta",
+    onClick: () => {
+      state.alertPrefs = {
+        fornecedorDiasAntes: Math.max(0, Number(fornDiasInp.value ?? 3)),
+        dividaDiasAntes: Math.max(0, Number(divDiasInp.value ?? 3))
+      };
+      saveAlertPrefs(state.alertPrefs);
+      showToast("Preferências de notificação salvas!", "success");
+      renderMain();
+    }
+  });
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-cfg-alertas",
+      title: "🔔 Antecedência de Notificação — Fornecedores e Dívidas",
+      subtitle: "Defina quantos dias antes o Painel Crítico deve avisar",
+      badgeText: `Forn: ${state.alertPrefs.fornecedorDiasAntes ?? 3}d • Dív: ${state.alertPrefs.dividaDiasAntes ?? 3}d`,
+      badgeClass: "badge-info",
+      children: [
+        el("div", { class: "grid-2" }, [
+          formField("Avisar pagamento de fornecedor quantos dias antes?", fornDiasInp, {
+            helpText: "Ex: 3 = avisa quando faltar 3 dias ou menos (0 = apenas no dia/atrasado)"
+          }),
+          formField("Avisar vencimento de dívidas quantos dias antes?", divDiasInp, {
+            helpText: "Ex: 3 = avisa quando faltar 3 dias ou menos (0 = apenas no dia/atrasado)"
+          })
+        ]),
+        btnSaveAlerts
+      ]
+    })
+  );
+
+  // 1. Dias de conferência desatualizada
+  const staleInp = el("input", { type: "number", min: "1", max: "60", value: state.staleDays });
+  container.append(
+    createAdminAccordion({
+      key: "adm-cfg-conferencia",
+      title: "🕒 Regra de Conferência Desatualizada",
+      subtitle: "Prazo máximo sem conferência de estoque",
+      badgeText: `${state.staleDays} dia(s)`,
+      badgeClass: "badge-warning",
+      children: [
+        el("div", { style: "display:flex; gap:0.6rem; align-items:flex-end; flex-wrap:wrap;" }, [
+          formField("Marcar como desatualizado após (dias)", staleInp),
+          el("button", {
+            type: "button",
+            class: "btn btn-primary",
+            text: "Aplicar",
+            onClick: () => {
+              state.staleDays = Math.max(1, Number(staleInp.value || 7));
+              showToast(`Regra atualizada para ${state.staleDays} dias.`, "success");
+              renderMain();
+            }
+          })
+        ])
+      ]
+    })
+  );
+
+  // 2. Criar novo usuário
+  const nomeInp = el("input", { type: "text", placeholder: "Nome completo" });
+  const loginInp = el("input", { type: "text", placeholder: "ex: joao" });
+  const senhaInp = el("input", { type: "password", placeholder: "Senha inicial (mín. 6)" });
+  const wppUserInp = el("input", { type: "tel", placeholder: "Ex: 73999999999" });
   const roleSel = el("select", {}, [
     el("option", { value: "funcionario", text: "Funcionário" }),
     el("option", { value: "comprador", text: "Comprador" }),
     el("option", { value: "admin", text: "Administrador" })
   ]);
-  const wppInp = el("input", { type: "tel", placeholder: "WhatsApp (ex: 73999999999)" });
-
-  const formaPgtoSalSel = el("select", {}, [
+  const formaSalSel = el("select", {}, [
     el("option", { value: "SALARIO_MINIMO", text: "Salário Mínimo" }),
     el("option", { value: "QUINZENAL", text: "Quinzenal" }),
     el("option", { value: "DIARIA", text: "Diária" }),
     el("option", { value: "MENSAL_FIXO", text: "Mensal Fixo" })
   ]);
-  const valorBaseInp = createMoneyInput({ placeholder: "0,00" });
-  const recFuncFields = buildRecorrenciaFields("func-new", { recorrencia_pagamento: "MENSAL_DIA", dia_pagamento: 6 });
+  const valBaseInp = createMoneyInput({ value: 0, placeholder: "0,00" });
+  const recUserFields = buildRecorrenciaFields("user-new", {}, { allowDiaria: true });
 
-  // Massa terceirizada no cadastro
-  const cadMassaChkId = nextFieldId("cad-faz-massa");
-  const cadMassaChk = el("input", {
-    id: cadMassaChkId,
+  const fazMassaChkId = nextFieldId("new-faz-massa");
+  const fazMassaChk = el("input", {
+    id: fazMassaChkId,
     type: "checkbox",
     style: "width:20px; height:20px; accent-color: var(--primary);"
   });
-  const cadValorMassaInp = createMoneyInput({ value: 25, placeholder: "25,00" });
-  const cadValorMassaWrap = formField("Valor por massa feita (R$)", cadValorMassaInp);
-  cadValorMassaWrap.classList.add("hidden");
-  cadMassaChk.addEventListener("change", () => {
-    cadValorMassaWrap.classList.toggle("hidden", !cadMassaChk.checked);
+  const valorMassaInp = createMoneyInput({ value: 25, placeholder: "25,00" });
+  const valorMassaWrap = formField("Valor pago por massa feita (R$)", valorMassaInp, {
+    helpText: "Pago à parte, sem necessidade de ponto para essa produção"
+  });
+  valorMassaWrap.classList.add("hidden");
+  fazMassaChk.addEventListener("change", () => {
+    valorMassaWrap.classList.toggle("hidden", !fazMassaChk.checked);
   });
 
-  const cadMassaBox = el("div", { class: "item-row", style: "margin-bottom:0.75rem;" }, [
+  const massaToggleBox = el("div", { class: "item-row", style: "margin-bottom:0.75rem;" }, [
     el("label", {
-      for: cadMassaChkId,
+      for: fazMassaChkId,
       style: "display:flex; align-items:center; gap:0.55rem; margin:0; cursor:pointer; font-weight:700;"
     }, [
-      cadMassaChk,
-      "🫓 Também faz massa terceirizada? (ganha por massa feita, à parte do salário e sem precisar bater ponto)"
+      fazMassaChk,
+      "🫓 Faz massa terceirizada? (ganha por quantidade de massa feita, à parte do salário)"
     ]),
-    cadValorMassaWrap
+    valorMassaWrap
   ]);
 
-  const btnCriarUser = el("button", {
+  const btnCreateUser = el("button", {
     type: "button",
-    class: "btn btn-primary btn-block",
-    text: "Criar Usuário da Equipe",
+    class: "btn btn-primary",
+    text: "Criar Usuário",
     onClick: async () => {
-      const loginClean = userInp.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
-      const pass = passInp.value;
-      if (!nomeInp.value.trim() || !loginClean || pass.length < 6) {
-        showToast("Preencha nome, usuário e senha (mín. 6 caracteres).", "error");
+      const login = loginInp.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
+      const pass = senhaInp.value;
+      const nome = nomeInp.value.trim();
+      if (!nome || !login || pass.length < 6) {
+        showToast("Preencha nome, login e senha (mín. 6 caracteres).", "error");
         return;
       }
 
-      const email = `${loginClean}${INTERNAL_EMAIL_DOMAIN}`;
+      const email = `${login}${INTERNAL_EMAIL_DOMAIN}`;
       const { data: authData, error: authErr } = await adminProvisionClient.auth.signUp({
         email,
-        password: pass
+        password: pass,
+        options: { data: { nome_completo: nome, username: login, perfil: roleSel.value } }
       });
 
-      if (authErr || !authData?.user?.id) {
-        showToast(`Erro ao criar acesso: ${authErr?.message || "falha no auth"}`, "error");
+      if (authErr || !authData?.user) {
+        showToast(`Erro ao criar usuário: ${authErr?.message || "falha no cadastro"}`, "error");
         return;
       }
 
-      const phone = normalizePhoneBR(wppInp.value);
-      const recData = recFuncFields.getValues();
-      const fazMassa = cadMassaChk.checked;
+      const recData = recUserFields.getValues();
+      const fazMassa = fazMassaChk.checked;
+      const valorPorMassa = fazMassa ? parseMoneyInput(valorMassaInp.value) : 0;
+
       const { error: profErr } = await safeDbInsert("usuarios", {
         id: authData.user.id,
-        username: loginClean,
-        nome_completo: nomeInp.value.trim(),
+        username: login,
+        nome_completo: nome,
         perfil: roleSel.value,
-        telefone_wpp: phone || null,
-        forma_pagamento_salario: formaPgtoSalSel.value,
-        valor_base_pagamento: parseMoneyInput(valorBaseInp.value),
+        telefone_wpp: normalizePhoneBR(wppUserInp.value) || null,
+        forma_pagamento_salario: formaSalSel.value,
+        valor_base_pagamento: parseMoneyInput(valBaseInp.value),
         faz_massa: fazMassa,
-        valor_por_massa: fazMassa ? parseMoneyInput(cadValorMassaInp.value) : 0,
+        valor_por_massa: valorPorMassa,
         ...recData,
         ativo: true
       });
 
       if (profErr) {
-        showToast(`Usuário criado no Auth, mas houve erro no perfil: ${profErr.message}`, "error");
-        return;
+        showToast(`Usuário criado no Auth, mas houve aviso no perfil: ${profErr.message}`, "warning");
+      } else {
+        showToast(`Usuário "${nome}" criado! Login: ${login}`, "success");
       }
 
       nomeInp.value = "";
-      userInp.value = "";
-      passInp.value = "";
-      wppInp.value = "";
-      valorBaseInp.value = "";
-      cadMassaChk.checked = false;
-      cadValorMassaWrap.classList.add("hidden");
-      showToast(`Usuário "${loginClean}" cadastrado!`, "success");
+      loginInp.value = "";
+      senhaInp.value = "";
+      wppUserInp.value = "";
+      valBaseInp.value = "";
+      fazMassaChk.checked = false;
+      valorMassaWrap.classList.add("hidden");
       await loadAllData();
       renderMain();
     }
   });
 
-  cadCard.append(
-    el("div", { class: "grid-3" }, [
-      formField("Nome", nomeInp, { required: true }),
-      formField("Usuário de Login", userInp, { required: true }),
-      formField("Senha do Usuário", passInp, { required: true })
-    ]),
-    el("div", { class: "grid-3" }, [
-      formField("Perfil", roleSel),
-      formField("Telefone WhatsApp", wppInp),
-      formField("Forma de Pagamento (Salário)", formaPgtoSalSel)
-    ]),
-    formField("Valor Base do Salário (R$)", valorBaseInp),
-    cadMassaBox,
-    recFuncFields.wrapper,
-    btnCriarUser
+  container.append(
+    createAdminAccordion({
+      key: "adm-cfg-novo-usuario",
+      title: "+ Cadastrar Novo Usuário",
+      subtitle: "Criar acesso para funcionário, comprador ou administrador",
+      children: [
+        el("div", { class: "grid-3" }, [
+          formField("Nome completo", nomeInp, { required: true }),
+          formField("Login de acesso", loginInp, { required: true, helpText: "Sem espaços (ex: pedro)" }),
+          formField("Senha inicial", senhaInp, { required: true })
+        ]),
+        el("div", { class: "grid-3" }, [
+          formField("Perfil", roleSel),
+          formField("WhatsApp", wppUserInp),
+          formField("Forma de Pagamento", formaSalSel)
+        ]),
+        formField("Valor Base Salário (R$)", valBaseInp),
+        massaToggleBox,
+        recUserFields.wrapper,
+        btnCreateUser
+      ]
+    })
   );
-  container.append(cadCard);
 
-  const equipeCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "👥 Usuários Cadastrados (Clique no lápis para editar ou na ficha para detalhes)" })
-  ]);
+  // 2b. Usuários Cadastrados
+  const userRows = [];
   for (const u of state.usuarios) {
-    equipeCard.append(
+    const diasSemFoto = getDiasSemFotoDoFuncionario(u, 14).length;
+
+    const btnFicha = el("button", {
+      type: "button",
+      class: "btn btn-primary btn-sm",
+      text: "📋 Ficha",
+      onClick: () => abrirModalFichaFuncionario(u)
+    });
+
+    const btnEdit = el("button", {
+      type: "button",
+      class: "btn btn-outline btn-sm",
+      title: `Editar ${getUserDisplayName(u)}`,
+      "aria-label": `Editar ${getUserDisplayName(u)}`,
+      text: "✏️",
+      onClick: () => abrirModalEditarUsuario(u)
+    });
+
+    const btnToggle = el("button", {
+      type: "button",
+      class: `btn btn-sm ${u.ativo === false ? "btn-success" : "btn-outline"}`,
+      text: u.ativo === false ? "Ativar" : "Desativar",
+      onClick: async () => {
+        await safeDbUpdate("usuarios", { ativo: u.ativo === false }, "id", u.id);
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    const btnDeleteUser = el("button", {
+      type: "button",
+      class: "btn btn-danger btn-sm",
+      text: "Excluir",
+      onClick: async () => {
+        if (u.id === state.profile.id) {
+          showToast("Você não pode excluir o próprio usuário logado.", "error");
+          return;
+        }
+        const ok = await confirmAction({
+          title: "Excluir Usuário",
+          message: `Deseja realmente excluir o usuário "${getUserDisplayName(u)}"?`,
+          confirmLabel: "Excluir",
+          danger: true
+        });
+        if (!ok) return;
+
+        const { error } = await supabase.from("usuarios").delete().eq("id", u.id);
+        if (error) {
+          if (error.code === "23503") {
+            const { error: softErr } = await safeDbUpdate("usuarios", { ativo: false }, "id", u.id);
+            if (softErr) {
+              showToast(`Erro ao desativar usuário: ${softErr.message}`, "error");
+              return;
+            }
+            showToast(`Usuário "${getUserDisplayName(u)}" desativado (histórico mantido).`, "success");
+            await loadAllData();
+            renderMain();
+            return;
+          }
+          showToast(`Erro ao excluir usuário: ${error.message}`, "error");
+          return;
+        }
+        showToast("Usuário excluído!", "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    userRows.push(
       el("div", { class: "item-row" }, [
         el("div", { class: "item-top" }, [
           el("div", {}, [
-            el("strong", { text: getUserDisplayName(u) }),
+            el("strong", { text: `${getUserDisplayName(u)} (${u.username || "sem login"})` }),
             el("div", {
               class: "page-subtitle",
-              text: `Login: ${u.username || "—"} • Perfil: ${u.perfil || "—"} • Salário: ${formatMoney(u.valor_base_pagamento || 0)}${u.faz_massa ? ` • 🫓 Massa: ${formatMoney(u.valor_por_massa || 0)}/un` : ""}`
+              text: `Perfil: ${u.perfil} • ${formatRecorrenciaLabel(u)}${u.faz_massa ? ` • 🫓 Massa (${formatMoney(u.valor_por_massa || 0)}/un)` : ""}`
             })
           ]),
-          el("div", { style: "display:flex; gap:0.4rem; align-items:center;" }, [
-            el("span", {
-              class: `badge ${u.ativo === false ? "badge-danger" : "badge-success"}`,
-              text: u.ativo === false ? "Inativo" : "Ativo"
-            }),
-            u.perfil !== "admin"
-              ? el("button", {
-                  type: "button",
-                  class: "btn btn-primary btn-sm",
-                  text: "📋 Ficha",
-                  onClick: () => abrirModalFichaFuncionario(u)
-                })
-              : null,
-            el("button", {
-              type: "button",
-              class: "btn btn-outline btn-sm",
-              title: `Editar ${getUserDisplayName(u)}`,
-              text: "✏️",
-              onClick: () => abrirModalEditarUsuario(u)
-            })
+          el("div", { style: "display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;" }, [
+            diasSemFoto > 0 ? el("span", { class: "badge badge-warning", text: `${diasSemFoto}d sem foto` }) : null,
+            el("span", { class: `badge ${u.ativo === false ? "badge-danger" : "badge-success"}`, text: u.ativo === false ? "Inativo" : "Ativo" }),
+            btnFicha,
+            btnEdit,
+            btnToggle,
+            u.id !== state.profile.id ? btnDeleteUser : null
           ])
         ])
       ])
     );
   }
-  container.append(equipeCard);
-
-  const diasInp = el("input", { type: "number", min: "1", max: "60", value: state.staleDays });
-  const btnSalvarPrazo = el("button", {
-    type: "button",
-    class: "btn btn-primary btn-sm",
-    text: "Aplicar",
-    onClick: () => {
-      state.staleDays = Math.max(1, Number(diasInp.value || 7));
-      showToast(`Prazo atualizado para ${state.staleDays} dia(s).`, "success");
-      renderMain();
-    }
-  });
 
   container.append(
-    el("div", { class: "card" }, [
-      el("h3", { class: "card-title", text: "⏱️ Prazo de Conferência Desatualizada" }),
-      el("div", { style: "display:flex; gap:0.5rem; align-items:center;" }, [
-        el("label", { for: nextFieldId("prazo"), style: "margin:0;", text: "Dias sem conferência:" }),
-        diasInp,
-        btnSalvarPrazo
-      ])
+    createAdminAccordion({
+      key: "adm-cfg-usuarios-lista",
+      title: "👥 Usuários Cadastrados",
+      subtitle: "Gerenciar perfis, fichas, ativação e exclusão",
+      badgeText: `${state.usuarios.length} usuário(s)`,
+      badgeClass: "badge-info",
+      children: userRows
+    })
+  );
+
+  // 3. Mercados / Locais de Compra
+  const locInp = el("input", { type: "text", placeholder: "Ex: Assaí, Atacadão, Mercado Central" });
+  const locaisChildren = [
+    el("div", { style: "display:flex; gap:0.5rem; align-items:flex-end; margin-bottom:0.75rem;" }, [
+      formField("Novo mercado", locInp),
+      el("button", {
+        type: "button",
+        class: "btn btn-primary",
+        text: "Adicionar",
+        onClick: async () => {
+          const created = await adicionarNovoLocalCompra(locInp.value);
+          if (created) {
+            locInp.value = "";
+            renderMain();
+          }
+        }
+      })
     ])
+  ];
+  for (const l of state.locaisCompra) {
+    locaisChildren.push(
+      el("div", { class: "item-row" }, [
+        el("div", { class: "item-top" }, [
+          el("strong", { text: l.nome }),
+          el("span", { class: "badge badge-neutral", text: `Usado ${l.frequencia_uso || 0}x` })
+        ])
+      ])
+    );
+  }
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-cfg-mercados",
+      title: "🏪 Mercados / Locais de Compra",
+      subtitle: "Adicionar ou consultar estabelecimentos cadastrados",
+      badgeText: `${state.locaisCompra.length} local(is)`,
+      badgeClass: "badge-neutral",
+      children: locaisChildren
+    })
+  );
+
+  // 4. Formas de pagamento
+  const fpNome = el("input", { type: "text", placeholder: "Ex: PIX, Dinheiro, Cartão" });
+  const fpChildren = [
+    el("div", { style: "display:flex; gap:0.5rem; align-items:flex-end; margin-bottom:0.75rem;" }, [
+      formField("Nome da forma de pagamento", fpNome),
+      el("button", {
+        type: "button",
+        class: "btn btn-primary",
+        text: "Adicionar",
+        onClick: async () => {
+          if (!fpNome.value.trim()) return;
+          await safeDbInsert("formas_pagamento", { nome: fpNome.value.trim() });
+          fpNome.value = "";
+          showToast("Forma de pagamento adicionada!", "success");
+          await loadAllData();
+          renderMain();
+        }
+      })
+    ])
+  ];
+  for (const fp of state.formasPagamento) {
+    fpChildren.push(el("div", { class: "item-row", text: fp.nome }));
+  }
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-cfg-formas-pagamento",
+      title: "💳 Formas de Pagamento",
+      subtitle: "Gerenciar meios de pagamento disponíveis nas compras",
+      badgeText: `${state.formasPagamento.length} forma(s)`,
+      badgeClass: "badge-neutral",
+      children: fpChildren
+    })
   );
 }
 
-// ==================== BOOT ====================
-(async function init() {
+// ==================== BOOTSTRAP ====================
+async function init() {
   applyTheme();
   registerSW();
-  const { data } = await supabase.auth.getSession();
-  if (data?.session) {
-    await handleAuthenticated(data.session);
+  const { data: { session } } = await supabase.auth.getSession();
+  if (session) {
+    await handleAuthenticated(session);
+  } else {
+    $("#login-screen")?.classList.remove("hidden");
   }
-})();
+
+  supabase.auth.onAuthStateChange((event, sess) => {
+    if (event === "SIGNED_OUT") {
+      $("#app-shell")?.classList.add("hidden");
+      $("#login-screen")?.classList.remove("hidden");
+    } else if (event === "SIGNED_IN" && sess && !state.session) {
+      handleAuthenticated(sess);
+    }
+  });
+}
+
+init();
