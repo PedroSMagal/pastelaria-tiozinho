@@ -17,105 +17,53 @@ const adminProvisionClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   }
 });
 
-// ==================== TEMA MINIMALISTA (CLARO / ESCURO / SISTEMA) ====================
+// ==================== TEMA (PADRÃO CLARO + TOGGLE LUA/SOL) ====================
 const THEME_KEY = "pastelaria_theme_pref";
 
-function injectMinimalThemeStyles() {
-  if (document.getElementById("pastelaria-theme-vars")) return;
-  const style = document.createElement("style");
-  style.id = "pastelaria-theme-vars";
-  style.textContent = `
-    :root {
-      --bg: #f8fafc;
-      --surface: #ffffff;
-      --surface-alt: #f1f5f9;
-      --text: #0f172a;
-      --text-muted: #475569;
-      --border: #e2e8f0;
-      --primary: #d97706;
-      --primary-soft: rgba(217, 119, 6, 0.12);
-      --success: #16a34a;
-      --danger: #dc2626;
-      --danger-soft: rgba(220, 38, 38, 0.10);
-      --warning: #d97706;
-      --info: #2563eb;
-    }
-    html[data-theme="dark"] {
-      --bg: #0b0f17;
-      --surface: #111827;
-      --surface-alt: #1e293b;
-      --text: #f1f5f9;
-      --text-muted: #94a3b8;
-      --border: #1f2937;
-      --primary: #f59e0b;
-      --primary-soft: rgba(245, 158, 11, 0.14);
-      --success: #22c55e;
-      --danger: #f87171;
-      --danger-soft: rgba(248, 113, 113, 0.14);
-      --warning: #fbbf24;
-      --info: #60a5fa;
-      color-scheme: dark;
-    }
-    body {
-      background: var(--bg);
-      color: var(--text);
-      transition: background-color 0.2s ease, color 0.2s ease;
-    }
-    .card, .item-row, .stat-box, .hub-tile, .modal-box {
-      background: var(--surface) !important;
-      color: var(--text) !important;
-      border-color: var(--border) !important;
-    }
-    .item-row.alert-low {
-      background: var(--danger-soft) !important;
-      border-left: 4px solid var(--danger) !important;
-    }
-    input, select, textarea {
-      background: var(--surface-alt) !important;
-      color: var(--text) !important;
-      border: 1px solid var(--border) !important;
-    }
-    input:focus, select:focus, textarea:focus, button:focus-visible {
-      outline: 2px solid var(--primary) !important;
-      outline-offset: 2px;
-    }
-    .page-subtitle, .stat-label, .hub-tile-desc {
-      color: var(--text-muted) !important;
-    }
-    .cart-divider {
-      display: flex;
-      align-items: center;
-      gap: 0.6rem;
-      margin: 1.1rem 0 0.65rem;
-      font-weight: 800;
-      font-size: 0.92rem;
-      color: var(--text-muted);
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-    .cart-divider::before, .cart-divider::after {
-      content: "";
-      flex: 1;
-      height: 1px;
-      background: var(--border);
-    }
-  `;
-  document.head.appendChild(style);
+const SUBGRUPO_EMOJIS = {
+  "Pastel": "🥟",
+  "Limpeza": "🧹",
+  "Descartáveis": "🥤",
+  "Embalagens": "📦",
+  "Bebidas": "🧃",
+  "Massa": "🫓",
+  "Salgado": "🥐"
+};
+
+function getSubgrupoEmoji(subgrupo) {
+  const clean = String(subgrupo || "").trim();
+  if (SUBGRUPO_EMOJIS[clean]) return SUBGRUPO_EMOJIS[clean];
+  const foundKey = Object.keys(SUBGRUPO_EMOJIS).find(
+    (k) => k.toLowerCase() === clean.toLowerCase()
+  );
+  return foundKey ? SUBGRUPO_EMOJIS[foundKey] : "🍽️";
+}
+
+function getResolvedTheme() {
+  const saved = localStorage.getItem(THEME_KEY);
+  return saved === "dark" ? "dark" : "light";
+}
+
+function updateThemeToggleButton(resolvedTheme) {
+  const btn = document.querySelector("#btn-theme-toggle");
+  if (!btn) return;
+  if (resolvedTheme === "dark") {
+    btn.textContent = "☀️";
+    btn.title = "Mudar para modo claro";
+    btn.setAttribute("aria-label", "Mudar para modo claro");
+  } else {
+    btn.textContent = "🌙";
+    btn.title = "Mudar para modo escuro";
+    btn.setAttribute("aria-label", "Mudar para modo escuro");
+  }
 }
 
 function applyTheme(pref = null) {
-  const saved = pref || localStorage.getItem(THEME_KEY) || "system";
-  if (pref) localStorage.setItem(THEME_KEY, pref);
-  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const resolved = saved === "system" ? (prefersDark ? "dark" : "light") : saved;
-  document.documentElement.setAttribute("data-theme", resolved);
+  const target = pref === "dark" || pref === "light" ? pref : getResolvedTheme();
+  localStorage.setItem(THEME_KEY, target);
+  document.documentElement.setAttribute("data-theme", target);
+  updateThemeToggleButton(target);
 }
-
-window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener("change", () => {
-  if ((localStorage.getItem(THEME_KEY) || "system") === "system") {
-    applyTheme("system");
-  }
-});
 
 // ==================== STATE ====================
 const state = {
@@ -123,7 +71,7 @@ const state = {
   profile: null,
   activeTab: "inicio",
   adminMarketMode: "low",
-  financeSubTab: "resumo", // resumo | caixa | dinheiro | cartao | pix | dividas
+  financeSubTab: "resumo",
   staleDays: 7,
   produtos: [],
   categorias: [],
@@ -156,9 +104,7 @@ const state = {
     finDataIni: "",
     finDataFim: ""
   },
-  // Carrinho: { [produtoId]: timestampDeInclusao } (ordem de colocação no carrinho)
   compraCart: {},
-  // Draft de pedido por fornecedor: { [fornecedorId]: { [produtoId]: { checked, qty, valorUnit } } }
   fornecedorOrderDrafts: {}
 };
 
@@ -211,28 +157,6 @@ async function safeDbUpdate(table, payload, matchCol, matchVal) {
     return { data: null, error };
   }
   return { data: null, error: { message: `Falha ao atualizar ${table}` } };
-}
-
-async function runSchemaHealthCheck() {
-  const checks = [
-    { table: "produtos", cols: ["nome", "subgrupo", "emoji", "unidade", "quantidade_atual", "limite_minimo", "ativo", "atualizado_em"] },
-    { table: "compras", cols: ["comprador_id", "valor_total", "forma_pagamento", "parcelas", "local_compra_nome"] },
-    { table: "fornecedores", cols: ["nome", "whatsapp", "saldo_devedor", "recorrencia_pagamento", "proxima_data_pagamento"] },
-    { table: "usuarios", cols: ["username", "nome_completo", "perfil", "forma_pagamento_salario", "valor_base_pagamento", "proxima_data_pagamento"] },
-    { table: "pagamentos_funcionarios", cols: ["usuario_id", "tipo_pagamento", "forma_pagamento", "valor", "valor_bruto", "valor_abatido", "saldo_restante"] },
-    { table: "faltas_funcionarios", cols: ["usuario_id", "data_falta", "justificada", "motivo"] },
-    { table: "registros_ponto", cols: ["usuario_id", "foto_base64", "latitude", "longitude"] },
-    { table: "dividas_admin", cols: ["titulo", "valor_total", "valor_pago", "data_vencimento", "recorrencia", "status"] }
-  ];
-
-  const issues = [];
-  for (const c of checks) {
-    const { error } = await supabase.from(c.table).select(c.cols.join(",")).limit(1);
-    if (error) {
-      issues.push(`${c.table}: ${error.message}`);
-    }
-  }
-  return issues;
 }
 
 // ==================== PWA & NOTIFICAÇÕES ====================
@@ -344,6 +268,12 @@ $("#modal-overlay")?.addEventListener("click", (e) => {
   if (e.target.id === "modal-overlay") closeModal();
 });
 
+$("#btn-theme-toggle")?.addEventListener("click", () => {
+  const next = getResolvedTheme() === "dark" ? "light" : "dark";
+  applyTheme(next);
+  showToast(next === "dark" ? "Modo escuro ativado." : "Modo claro ativado.", "info");
+});
+
 // ==================== HELPERS DE DOM, IHM E FORMATAÇÃO ====================
 let uidCounter = 0;
 function nextFieldId(prefix = "fld") {
@@ -370,7 +300,6 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
-// Campo acessível seguindo IHM (label for/id associado explicitamente + texto de ajuda opcional)
 function formField(labelText, controlEl, { helpText = "", required = false } = {}) {
   const id = controlEl.id || nextFieldId("ihm");
   controlEl.id = id;
@@ -510,11 +439,12 @@ function formatRecorrenciaLabel(obj) {
 }
 
 function getSubgrupo(p) {
-  return (p.subgrupo && p.subgrupo.trim()) || (p.categoria_nome && p.categoria_nome.trim()) || "Geral";
+  return (p.subgrupo && p.subgrupo.trim()) || (p.categoria_nome && p.categoria_nome.trim()) || "Pastel";
 }
 
 function getProdutoLabelWithEmoji(p) {
-  const emoji = (p.emoji || "").trim();
+  const sub = getSubgrupo(p);
+  const emoji = getSubgrupoEmoji(sub);
   return emoji ? `${emoji} ${p.nome}` : p.nome;
 }
 
@@ -530,7 +460,15 @@ function isLowStock(p) {
 }
 
 function getAllSubgrupos() {
-  const set = new Set(["Geral", "Recheios", "Massas", "Bebidas", "Limpeza", "Embalagens", "Fritura"]);
+  const set = new Set([
+    "Pastel",
+    "Limpeza",
+    "Descartáveis",
+    "Embalagens",
+    "Bebidas",
+    "Massa",
+    "Salgado"
+  ]);
   for (const c of state.categorias) {
     if (c.ativo !== false && c.nome) set.add(c.nome.trim());
   }
@@ -610,8 +548,8 @@ function buildFilterBar(container, { showSort = true, defaultSort = "desatualiza
 
   const searchInput = el("input", {
     type: "search",
-    "aria-label": "Pesquisar por nome ou categoria",
-    placeholder: "🔍 Pesquisar por nome ou categoria...",
+    "aria-label": "Pesquisar por nome ou subgrupo",
+    placeholder: "🔍 Pesquisar por nome ou subgrupo...",
     value: state.filters.search,
     onInput: (e) => {
       state.filters.search = e.target.value;
@@ -620,15 +558,16 @@ function buildFilterBar(container, { showSort = true, defaultSort = "desatualiza
   });
 
   const subSelect = el("select", {
-    "aria-label": "Filtrar por categoria",
+    "aria-label": "Filtrar por subgrupo",
     onChange: (e) => {
       state.filters.subgrupo = e.target.value;
       renderMain();
     }
   });
-  subSelect.append(el("option", { value: "TODOS", text: "Todas as Categorias" }));
+  subSelect.append(el("option", { value: "TODOS", text: "Todos os Subgrupos" }));
   for (const s of getAllSubgrupos()) {
-    subSelect.append(el("option", { value: s, text: s, selected: state.filters.subgrupo === s }));
+    const em = getSubgrupoEmoji(s);
+    subSelect.append(el("option", { value: s, text: `${em} ${s}`, selected: state.filters.subgrupo === s }));
   }
 
   bar.append(searchInput, subSelect);
@@ -908,7 +847,6 @@ function getTabsForRole() {
     ];
   }
 
-  // Administrador (Cadastrar Equipe movido para Config)
   const overdueCount = getPendingDeliveries().filter(isOverOneDay).length;
   const lowCount = state.produtos.filter((p) => p.ativo !== false && isLowStock(p)).length;
   return [
@@ -988,39 +926,53 @@ function renderMain() {
   renderAdminHub(container);
 }
 
-// ==================== MINHA CONTA (NOME, LOGIN, SENHA & TEMA) ====================
+// ==================== MINHA CONTA (SOMENTE ADMIN PODE ALTERAR DADOS DO USUÁRIO) ====================
 function renderMinhaConta(container) {
   const prof = state.profile;
-  const currentTheme = localStorage.getItem(THEME_KEY) || "system";
+  const isAdmin = prof?.perfil === "admin";
 
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "👤 Minha Conta e Aparência" }),
-        el("p", { class: "page-subtitle", text: "Altere seu nome, login de acesso, senha ou tema do aplicativo" })
+        el("h2", { class: "page-title", text: "👤 Minha Conta" }),
+        el("p", {
+          class: "page-subtitle",
+          text: isAdmin
+            ? "Gerencie seus dados de acesso"
+            : "Apenas o administrador pode alterar suas informações cadastrais"
+        })
       ])
     ])
   );
 
-  // Aparência minimalista
-  const themeCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "🎨 Tema do Aplicativo" })
+  const infoCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "📋 Informações da Conta" }),
+    el("div", { class: "item-row" }, [
+      el("div", {}, [el("strong", { text: "Nome: " }), el("span", { text: getUserDisplayName(prof) })]),
+      el("div", {}, [el("strong", { text: "Usuário de login: " }), el("span", { text: prof.username || "—" })]),
+      el("div", {}, [el("strong", { text: "Perfil: " }), el("span", { text: prof.perfil || "—" })]),
+      prof.telefone_wpp
+        ? el("div", {}, [el("strong", { text: "WhatsApp: " }), el("span", { text: prof.telefone_wpp })])
+        : null
+    ])
   ]);
-  const themeSel = el("select", {}, [
-    el("option", { value: "system", text: "Automático (Seguir sistema do aparelho)", selected: currentTheme === "system" }),
-    el("option", { value: "light", text: "Modo Claro", selected: currentTheme === "light" }),
-    el("option", { value: "dark", text: "Modo Escuro", selected: currentTheme === "dark" })
-  ]);
-  themeSel.addEventListener("change", (e) => {
-    applyTheme(e.target.value);
-    showToast("Tema atualizado!", "success");
-  });
-  themeCard.append(formField("Preferência de exibição", themeSel));
-  container.append(themeCard);
+  container.append(infoCard);
 
-  // Dados cadastrais (Nome e Login)
+  if (!isAdmin) {
+    container.append(
+      el("div", { class: "card", style: "border-left: 4px solid var(--warning);" }, [
+        el("p", {
+          class: "page-subtitle",
+          text: "🔒 Alterações de nome, usuário, senha ou telefone são feitas exclusivamente pelo administrador."
+        })
+      ])
+    );
+    return;
+  }
+
+  // Somente admin pode alterar dados cadastrais e senha
   const dadosCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "✏️ Alterar Nome e Login" })
+    el("h3", { class: "card-title", text: "✏️ Alterar Nome e Login (Admin)" })
   ]);
   const nomeInp = el("input", { type: "text", value: prof.nome_completo || "" });
   const loginInp = el("input", { type: "text", value: prof.username || "" });
@@ -1066,10 +1018,10 @@ function renderMinhaConta(container) {
       state.profile.nome_completo = novoNome;
       state.profile.username = novoLogin;
       state.profile.telefone_wpp = normalizePhoneBR(wppInp.value) || null;
-      const roleLabel = { admin: "Administrador", comprador: "Comprador", funcionario: "Funcionário" }[prof.perfil] || prof.perfil;
-      $("#user-badge").textContent = `${novoNome} • ${roleLabel}`;
+      $("#user-badge").textContent = `${novoNome} • Administrador`;
       showToast("Dados da conta atualizados!", "success");
       await loadAllData();
+      renderMain();
     }
   });
 
@@ -1083,9 +1035,8 @@ function renderMinhaConta(container) {
   );
   container.append(dadosCard);
 
-  // Alterar Senha
   const passCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "🔒 Alterar Senha" })
+    el("h3", { class: "card-title", text: "🔒 Alterar Senha (Admin)" })
   ]);
   const novaSenhaInp = el("input", { type: "password", placeholder: "Nova senha (mín. 6 caracteres)", autocomplete: "new-password" });
   const confSenhaInp = el("input", { type: "password", placeholder: "Repita a nova senha", autocomplete: "new-password" });
@@ -1292,7 +1243,7 @@ function renderFuncHub(container) {
     {
       icon: "📋",
       title: "Conferir Estoque",
-      desc: "Contar itens por categoria e atualizar quantidades",
+      desc: "Contar itens por subgrupo e atualizar quantidades",
       badge: desatualizados ? `${desatualizados} desat.` : null,
       tab: "conferir"
     },
@@ -1327,7 +1278,7 @@ function renderFuncHub(container) {
     {
       icon: "👤",
       title: "Minha Conta",
-      desc: "Mudar nome, login, senha ou modo escuro",
+      desc: "Consultar os dados da sua conta",
       badge: null,
       tab: "minha_conta"
     }
@@ -1631,7 +1582,7 @@ function renderFuncConferir(container) {
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "Conferir Estoque" }),
-        el("p", { class: "page-subtitle", text: "Organizado por categoria • Itens desatualizados aparecem no topo" })
+        el("p", { class: "page-subtitle", text: "Organizado por subgrupo • Itens desatualizados aparecem no topo" })
       ])
     ])
   );
@@ -1653,7 +1604,7 @@ function renderFuncConferir(container) {
     });
 
     const badges = [
-      el("span", { class: "badge badge-info", text: getSubgrupo(p) }),
+      el("span", { class: "badge badge-info", text: `${getSubgrupoEmoji(getSubgrupo(p))} ${getSubgrupo(p)}` }),
       el("span", { class: "badge badge-neutral", text: `Atual: ${p.quantidade_atual ?? 0} ${p.unidade || "un"}` })
     ];
     if (low) badges.push(el("span", { class: "badge badge-danger", text: "Estoque Baixo" }));
@@ -1722,7 +1673,7 @@ function renderFuncProdutos(container) {
         el("div", { class: "item-top" }, [
           el("strong", { text: getProdutoLabelWithEmoji(p) }),
           el("div", { style: "display:flex; gap:0.35rem; flex-wrap:wrap;" }, [
-            el("span", { class: "badge badge-info", text: getSubgrupo(p) }),
+            el("span", { class: "badge badge-info", text: `${getSubgrupoEmoji(getSubgrupo(p))} ${getSubgrupo(p)}` }),
             el("span", { class: "badge badge-neutral", text: `Saldo: ${p.quantidade_atual ?? 0} ${p.unidade || "un"}` }),
             low ? el("span", { class: "badge badge-danger", text: "Estoque Baixo" }) : null,
             stale ? el("span", { class: "badge badge-warning", text: "Desatualizado" }) : null
@@ -1980,7 +1931,7 @@ function renderCompradorHub(container) {
       [
         el("span", { class: "hub-tile-icon", text: "👤" }),
         el("span", { class: "hub-tile-title", text: "Minha Conta" }),
-        el("span", { class: "hub-tile-desc", text: "Alterar nome, senha ou tema" })
+        el("span", { class: "hub-tile-desc", text: "Consultar dados da sua conta" })
       ]
     )
   ]);
@@ -2063,9 +2014,6 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
 
   const baseItems = getFilteredProdutos({ onlyLow, forceAlpha: true });
 
-  // Separa:
-  // 1) Itens ainda NÃO colocados no carrinho (em cima, em ordem alfabética)
-  // 2) Itens JÁ colocados no carrinho (em baixo, na ordem de colocação no carrinho)
   const naoNoCarrinho = baseItems
     .filter((p) => !state.compraCart[p.id])
     .sort((a, b) => (a.nome || "").localeCompare(b.nome || "", "pt-BR"));
@@ -2107,7 +2055,7 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
               text: getProdutoLabelWithEmoji(p)
             }),
             el("div", { style: "display:flex; gap:0.35rem; align-items:center; margin-top:0.2rem; flex-wrap:wrap;" }, [
-              el("span", { class: "badge badge-info", text: getSubgrupo(p) }),
+              el("span", { class: "badge badge-info", text: `${getSubgrupoEmoji(getSubgrupo(p))} ${getSubgrupo(p)}` }),
               inCart ? el("span", { class: "badge badge-success", text: "✓ No carrinho" }) : null
             ])
           ])
@@ -2140,7 +2088,6 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
     }
   }
 
-  // Bloco final: Mercado + Valor Total + Forma de Pagamento + Parcelamento
   const finCard = el("div", { class: "card", style: "margin-top: 1rem; border: 2px solid var(--primary);" }, [
     el("h3", { class: "card-title", style: "font-size:1.15rem;", text: "💳 Finalizar Compra (Mercado e Pagamento)" })
   ]);
@@ -2300,7 +2247,6 @@ function renderCompradorLista(container, { onlyLow, showAdminSubtabs = false }) 
         );
       }
 
-      // Somente agora ao finalizar a compra o carrinho é limpo e os itens saem
       state.compraCart = {};
       showToast("Compra registrada com sucesso!", "success");
       await loadAllData();
@@ -2390,21 +2336,18 @@ function renderAdminHub(container) {
   const fornecedoresComSaldo = state.fornecedores.filter((f) => f.ativo !== false && Number(f.saldo_devedor || 0) > 0);
   const dividaFornecedores = fornecedoresComSaldo.reduce((acc, f) => acc + Number(f.saldo_devedor || 0), 0);
 
-  // Fornecedores perto do prazo (<= 3 dias ou vencidos)
   const fornecedoresPertoPrazo = state.fornecedores.filter((f) => {
     if (f.ativo === false || !f.proxima_data_pagamento) return false;
     const dias = daysUntilDate(f.proxima_data_pagamento);
     return dias !== null && dias <= 3;
   });
 
-  // Funcionários perto do prazo de pagamento (<= 3 dias)
   const funcionariosPertoPrazo = state.usuarios.filter((u) => {
     if (u.ativo === false || u.perfil === "admin" || !u.proxima_data_pagamento) return false;
     const dias = daysUntilDate(u.proxima_data_pagamento);
     return dias !== null && dias <= 3;
   });
 
-  // Dívidas do admin vencidas ou perto do vencimento (<= 3 dias)
   const dividasCriticas = state.dividasAdmin.filter((d) => {
     if (d.status === "PAGO") return false;
     const dias = daysUntilDate(d.data_vencimento);
@@ -2458,7 +2401,6 @@ function renderAdminHub(container) {
     ])
   );
 
-  // 1. Fornecedores perto do prazo (faltando 3 dias ou menos)
   const fornPrazoCard = el("div", { class: "card", style: fornecedoresPertoPrazo.length ? "border-left: 5px solid var(--danger);" : "" }, [
     el("h3", { class: "card-title", text: "🏭 Fornecedores Perto do Prazo (3 dias ou menos)" })
   ]);
@@ -2491,7 +2433,6 @@ function renderAdminHub(container) {
   }
   container.append(fornPrazoCard);
 
-  // 2. Produtos faltando / abaixo do mínimo
   const lowCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "🚨 Produtos Faltando (Abaixo do Limite Mínimo)" })
   ]);
@@ -2511,7 +2452,6 @@ function renderAdminHub(container) {
   }
   container.append(lowCard);
 
-  // 3. Outras informações críticas (Dívidas vencendo, entregas atrasadas, salários perto do prazo, estoque desatualizado)
   const critCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "⚠️ Outros Alertas Críticos" })
   ]);
@@ -2585,7 +2525,7 @@ function renderAdminHub(container) {
   container.append(critCard);
 }
 
-// ==================== FORNECEDORES (VALOR FIXO vs VARIÁVEL + SALDO DEVEDOR + PRAZO) ====================
+// ==================== FORNECEDORES ====================
 function formatWhatsAppOrderMessage(fornecedor, itens) {
   const lines = [
     `*PASTELARIA DO TIOZINHO*`,
@@ -2681,8 +2621,8 @@ function abrirModalLancamentoDividaFornecedor(fornecedor) {
 
   openModal(`Registrar Compra / Dívida — ${fornecedor.nome}`, (body) => {
     const modoSel = el("select", {}, [
-      el("option", { value: "PRODUTO_FIXO", text: "Por Produto (Preço Fixo × Quantidade — ex: Caldo de Cana)" }),
-      el("option", { value: "PESO_VARIAVEL", text: "Valor Variável / Por Peso (ex: Queijo pesado na hora)" })
+      el("option", { value: "PRODUTO_FIXO", text: "Por Produto (Preço Fixo × Quantidade)" }),
+      el("option", { value: "PESO_VARIAVEL", text: "Valor Variável / Por Peso" })
     ]);
 
     const prodSel = el("select", {}, [
@@ -2729,7 +2669,7 @@ function abrirModalLancamentoDividaFornecedor(fornecedor) {
     const boxFixo = el("div", {}, [
       formField("Produto do Fornecedor", prodSel),
       el("div", { class: "grid-2" }, [
-        formField("Quantidade (litros, un, etc.)", qtyInp),
+        formField("Quantidade", qtyInp),
         formField("Preço Unitário (R$)", unitPriceInp)
       ])
     ]);
@@ -2763,7 +2703,6 @@ function abrirModalLancamentoDividaFornecedor(fornecedor) {
           });
         }
 
-        // Se selecionou produto fixo, atualiza também o estoque automaticamente
         if (modoSel.value === "PRODUTO_FIXO" && prodSel.value) {
           const prodObj = prodsForn.find((p) => p.id === prodSel.value);
           const qAdd = Number(qtyInp.value || 0);
@@ -2806,9 +2745,9 @@ function abrirModalLancamentoDividaFornecedor(fornecedor) {
 function buildRecorrenciaFields(prefix, initial = {}) {
   const recSel = el("select", {}, [
     el("option", { value: "SOB_DEMANDA", text: "Sob demanda / Sem data fixa", selected: (initial.recorrencia_pagamento || "SOB_DEMANDA") === "SOB_DEMANDA" }),
-    el("option", { value: "MENSAL_DIA", text: "Todo dia X do mês (ex: todo dia 6)", selected: initial.recorrencia_pagamento === "MENSAL_DIA" }),
+    el("option", { value: "MENSAL_DIA", text: "Todo dia X do mês", selected: initial.recorrencia_pagamento === "MENSAL_DIA" }),
     el("option", { value: "QUINZENAL", text: "A cada 2 semanas (Quinzenal)", selected: initial.recorrencia_pagamento === "QUINZENAL" }),
-    el("option", { value: "SEMANAL", text: "Toda semana (ex: toda segunda-feira)", selected: initial.recorrencia_pagamento === "SEMANAL" }),
+    el("option", { value: "SEMANAL", text: "Toda semana", selected: initial.recorrencia_pagamento === "SEMANAL" }),
     el("option", { value: "DIARIA", text: "Por diária", selected: initial.recorrencia_pagamento === "DIARIA" })
   ]);
 
@@ -2877,12 +2816,11 @@ function renderAdminFornecedores(container) {
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "Fornecedores, Dívidas e Pedidos" }),
-        el("p", { class: "page-subtitle", text: "Gerencie valores fixos (ex: caldo de cana), valores por peso (ex: queijo), datas de pagamento e pedidos" })
+        el("p", { class: "page-subtitle", text: "Gerencie valores fixos, valores variáveis, datas de pagamento e pedidos" })
       ])
     ])
   );
 
-  // Novo Fornecedor
   const addCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Novo Fornecedor" })]);
   const nomeInput = el("input", { type: "text", placeholder: "Nome do fornecedor" });
   const telInput = el("input", { type: "tel", placeholder: "Ex: 73999999999" });
@@ -3141,7 +3079,7 @@ function renderAdminFornecedores(container) {
   renderRecebimentos(container);
 }
 
-// ==================== ABA ADMIN: FUNCIONÁRIOS (PAGAMENTO COMPLETO, FALTAS, PONTO, VALES, MENSAGENS) ====================
+// ==================== ABA ADMIN: FUNCIONÁRIOS ====================
 function abrirModalPagarFuncionario(u, valesEmAberto) {
   const totalVales = valesEmAberto.reduce((a, b) => a + Number(b.valor || 0), 0);
   const baseDefault = Number(u.valor_base_pagamento || 0);
@@ -3247,12 +3185,10 @@ function abrirModalPagarFuncionario(u, valesEmAberto) {
           return;
         }
 
-        // Marca os vales anteriores como ABATIDO para zerar o total a abater
         for (const v of valesEmAberto) {
           await safeDbUpdate("pagamentos_funcionarios", { status: "ABATIDO" }, "id", v.id);
         }
 
-        // Atualiza próxima data de pagamento se recorrente
         const proxData = computeNextPaymentDate({
           recorrencia: u.recorrencia_pagamento,
           diaMes: u.dia_pagamento,
@@ -3310,7 +3246,6 @@ function renderAdminFuncionariosPainel(container) {
     ])
   );
 
-  // Resumo por funcionário com botão de Pagar (abatendo vales e zerando)
   const resumoCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "📋 Resumo por Funcionário" })
   ]);
@@ -3347,7 +3282,6 @@ function renderAdminFuncionariosPainel(container) {
 
   const gridActions = el("div", { class: "grid-2" });
 
-  // Card 1: Lançar Vale + Registrar Falta
   const leftCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "💸 Lançar Vale & 🚫 Registrar Falta" })
   ]);
@@ -3398,7 +3332,6 @@ function renderAdminFuncionariosPainel(container) {
     }
   });
 
-  // Seção Registrar Falta de Funcionário
   const faltaDataInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
   const faltaJustSel = el("select", {}, [
     el("option", { value: "false", text: "Falta Não Justificada" }),
@@ -3452,7 +3385,6 @@ function renderAdminFuncionariosPainel(container) {
     btnRegistrarFalta
   );
 
-  // Card 2: Mensagens & Escala de Folgas
   const msgCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "💬 Mensagens & Escala de Folgas" })]);
   const destSel = el("select", {}, [
     el("option", { value: "", text: "📢 Aviso Geral (Todos)" }),
@@ -3549,7 +3481,6 @@ function renderAdminFuncionariosPainel(container) {
   gridActions.append(leftCard, msgCard);
   container.append(gridActions);
 
-  // Registros de Entrada (Foto + GPS) para o Admin
   const pontoCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "📸 Registros de Entrada da Equipe (Foto e Localização)" })
   ]);
@@ -3595,7 +3526,6 @@ function renderAdminFuncionariosPainel(container) {
   }
   container.append(pontoCard);
 
-  // Histórico de Faltas
   const faltasCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "🚫 Histórico de Faltas" })
   ]);
@@ -3622,7 +3552,6 @@ function renderAdminFuncionariosPainel(container) {
   }
   container.append(faltasCard);
 
-  // Histórico de Vales e Pagamentos
   const histPagCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "📜 Histórico de Vales e Pagamentos" })
   ]);
@@ -3653,55 +3582,113 @@ function renderAdminFuncionariosPainel(container) {
   container.append(histPagCard);
 }
 
-// ==================== ABA ADMIN: PRODUTOS (COM CATEGORIA DROPDOWN + EMOJI + IHM) ====================
+// ==================== ABA ADMIN: PRODUTOS (EMOJI POR SUBGRUPO + FORNECEDOR CONDICIONAL) ====================
 function renderAdminProdutos(container) {
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "Produtos e Categorias" }),
-        el("p", { class: "page-subtitle", text: "Cadastre produtos com emoji, categoria e fornecedor" })
+        el("h2", { class: "page-title", text: "Produtos e Subgrupos" }),
+        el("p", { class: "page-subtitle", text: "Cada subgrupo possui seu emoji automático e opções de fornecedor só ficam ativas quando habilitadas" })
       ])
     ])
   );
 
   const formCard = el("div", { class: "card" }, [el("h3", { class: "card-title", text: "+ Novo Produto" })]);
-  const emojiInp = el("input", {
-    type: "text",
-    maxLength: "4",
-    value: "🥟",
-    placeholder: "🥟",
-    style: "text-align:center; font-size:1.25rem;"
-  });
-  const nomeInp = el("input", { type: "text", placeholder: "Ex: Carne moída, Caldo de Cana, Queijo" });
+  const nomeInp = el("input", { type: "text", placeholder: "Ex: Pastel de Carne, Detergente, Copo 300ml" });
 
-  // Categoria como Dropdown + opção de criar nova categoria
-  const catSel = el("select", {}, [
-    ...getAllSubgrupos().map((c) => el("option", { value: c, text: c })),
-    el("option", { value: "__NOVA__", text: "+ Criar nova categoria..." })
+  const subSel = el("select", {}, [
+    ...getAllSubgrupos().map((s) => el("option", { value: s, text: `${getSubgrupoEmoji(s)} ${s}` })),
+    el("option", { value: "__NOVA__", text: "+ Criar novo subgrupo..." })
   ]);
-  const novaCatInp = el("input", { type: "text", placeholder: "Digite o nome da nova categoria" });
-  const novaCatWrap = formField("Nome da Nova Categoria", novaCatInp, { required: true });
-  novaCatWrap.classList.add("hidden");
+  const novaSubInp = el("input", { type: "text", placeholder: "Digite o nome do novo subgrupo" });
+  const novaSubWrap = formField("Nome do Novo Subgrupo", novaSubInp, { required: true });
+  novaSubWrap.classList.add("hidden");
 
-  catSel.addEventListener("change", () => {
-    novaCatWrap.classList.toggle("hidden", catSel.value !== "__NOVA__");
-    if (catSel.value === "__NOVA__") novaCatInp.focus();
+  const subEmojiPreview = el("small", {
+    class: "page-subtitle",
+    style: "display:block; margin-top:0.2rem;",
+    text: `Emoji do subgrupo: ${getSubgrupoEmoji(subSel.value)}`
   });
+
+  const syncSubgrupoEmojiPreview = () => {
+    const subName = subSel.value === "__NOVA__" ? novaSubInp.value.trim() : subSel.value;
+    subEmojiPreview.textContent = `Emoji do subgrupo: ${getSubgrupoEmoji(subName)}`;
+  };
+
+  subSel.addEventListener("change", () => {
+    novaSubWrap.classList.toggle("hidden", subSel.value !== "__NOVA__");
+    if (subSel.value === "__NOVA__") novaSubInp.focus();
+    syncSubgrupoEmojiPreview();
+  });
+  novaSubInp.addEventListener("input", syncSubgrupoEmojiPreview);
 
   const unInp = el("input", { type: "text", value: "un", placeholder: "un, kg, L, pct" });
   const minInp = el("input", { type: "number", step: "any", min: "0", value: "5" });
   const qtdInp = el("input", { type: "number", step: "any", min: "0", value: "0" });
 
-  const tipoPrecoSel = el("select", {}, [
+  // Opção que ativa os campos dependentes de fornecedor
+  const temFornecedorChkId = nextFieldId("tem-fornecedor");
+  const temFornecedorChk = el("input", {
+    id: temFornecedorChkId,
+    type: "checkbox",
+    style: "width:20px; height:20px; accent-color: var(--primary);"
+  });
+
+  const tipoPrecoSel = el("select", { disabled: true, "aria-disabled": "true" }, [
     el("option", { value: "FIXO", text: "Preço Fixo por Unidade/Litro" }),
     el("option", { value: "VARIAVEL", text: "Valor Variável (ex: Por peso na entrega)" })
   ]);
   const precoPadraoInp = createMoneyInput({ value: 0, placeholder: "0,00" });
+  precoPadraoInp.disabled = true;
+  precoPadraoInp.setAttribute("aria-disabled", "true");
 
-  const fornSel = el("select", {}, [
-    el("option", { value: "", text: "Sem fornecedor específico (Mercado)" }),
+  const fornSel = el("select", { disabled: true, "aria-disabled": "true" }, [
+    el("option", { value: "", text: "Selecione o fornecedor..." }),
     ...state.fornecedores.filter((f) => f.ativo !== false).map((f) => el("option", { value: f.id, text: f.nome }))
   ]);
+
+  const fornFieldsRow = el("div", { class: "grid-3" }, [
+    formField("Fornecedor", fornSel),
+    formField("Tipo de Preço", tipoPrecoSel),
+    formField("Preço Padrão (R$)", precoPadraoInp)
+  ]);
+
+  const syncFornecedorControls = () => {
+    const active = temFornecedorChk.checked;
+    fornSel.disabled = !active;
+    tipoPrecoSel.disabled = !active;
+    precoPadraoInp.disabled = !active;
+
+    fornSel.setAttribute("aria-disabled", String(!active));
+    tipoPrecoSel.setAttribute("aria-disabled", String(!active));
+    precoPadraoInp.setAttribute("aria-disabled", String(!active));
+
+    fornFieldsRow.style.opacity = active ? "1" : "0.55";
+    if (!active) {
+      fornSel.value = "";
+      precoPadraoInp.value = "";
+    }
+  };
+
+  temFornecedorChk.addEventListener("change", syncFornecedorControls);
+  syncFornecedorControls();
+
+  const temFornToggleBox = el(
+    "div",
+    {
+      class: "item-row",
+      style: "margin-bottom:0.85rem; padding:0.65rem 0.8rem;"
+    },
+    [
+      el("label", {
+        for: temFornecedorChkId,
+        style: "display:flex; align-items:center; gap:0.55rem; margin:0; cursor:pointer; font-weight:700;"
+      }, [
+        temFornecedorChk,
+        "Possui fornecedor? (ativa seleção de fornecedor, tipo de preço e preço padrão)"
+      ])
+    ]
+  );
 
   const btnSave = el("button", {
     type: "button",
@@ -3714,28 +3701,31 @@ function renderAdminProdutos(container) {
         return;
       }
 
-      let categoriaFinal = catSel.value;
-      if (categoriaFinal === "__NOVA__") {
-        categoriaFinal = novaCatInp.value.trim();
-        if (!categoriaFinal) {
-          showToast("Digite o nome da nova categoria.", "error");
-          novaCatInp.focus();
+      let subgrupoFinal = subSel.value;
+      if (subgrupoFinal === "__NOVA__") {
+        subgrupoFinal = novaSubInp.value.trim();
+        if (!subgrupoFinal) {
+          showToast("Digite o nome do novo subgrupo.", "error");
+          novaSubInp.focus();
           return;
         }
-        await safeDbInsert("categorias", { nome: categoriaFinal, ativo: true });
+        await safeDbInsert("categorias", { nome: subgrupoFinal, ativo: true });
       }
+
+      const emojiAuto = getSubgrupoEmoji(subgrupoFinal);
+      const hasForn = temFornecedorChk.checked;
 
       const { error } = await safeDbInsert("produtos", {
         nome: nomeInp.value.trim(),
-        emoji: emojiInp.value.trim() || "🥟",
-        subgrupo: categoriaFinal || "Geral",
-        categoria_nome: categoriaFinal || "Geral",
+        emoji: emojiAuto,
+        subgrupo: subgrupoFinal || "Pastel",
+        categoria_nome: subgrupoFinal || "Pastel",
         unidade: unInp.value.trim() || "un",
         limite_minimo: Number(minInp.value || 0),
         quantidade_atual: Number(qtdInp.value || 0),
-        tipo_precificacao: tipoPrecoSel.value,
-        preco_padrao: parseMoneyInput(precoPadraoInp.value),
-        fornecedor_id: fornSel.value || null,
+        tipo_precificacao: hasForn ? tipoPrecoSel.value : "VARIAVEL",
+        preco_padrao: hasForn ? parseMoneyInput(precoPadraoInp.value) : 0,
+        fornecedor_id: hasForn && fornSel.value ? fornSel.value : null,
         ativo: true
       });
 
@@ -3745,32 +3735,34 @@ function renderAdminProdutos(container) {
       }
 
       nomeInp.value = "";
-      novaCatInp.value = "";
+      novaSubInp.value = "";
       qtdInp.value = "0";
       precoPadraoInp.value = "";
+      temFornecedorChk.checked = false;
+      syncFornecedorControls();
+      syncSubgrupoEmojiPreview();
       showToast("Produto cadastrado!", "success");
       await loadAllData();
       renderMain();
     }
   });
 
+  const subGroup = formField("Subgrupo", subSel, { required: true });
+  subGroup.append(subEmojiPreview);
+
   formCard.append(
-    el("div", { class: "grid-3" }, [
-      formField("Emoji do Item", emojiInp, { helpText: "Ex: 🥟 🥤 🧀 🥩 🧽" }),
+    el("div", { class: "grid-2" }, [
       formField("Nome do Produto", nomeInp, { required: true }),
-      formField("Categoria", catSel, { required: true })
+      subGroup
     ]),
-    novaCatWrap,
+    novaSubWrap,
     el("div", { class: "grid-3" }, [
       formField("Unidade", unInp, { helpText: "un, kg, L, pct..." }),
       formField("Limite Mínimo", minInp),
       formField("Quantidade Inicial", qtdInp)
     ]),
-    el("div", { class: "grid-3" }, [
-      formField("Fornecedor", fornSel),
-      formField("Tipo de Preço", tipoPrecoSel),
-      formField("Preço Padrão (R$)", precoPadraoInp)
-    ]),
+    temFornToggleBox,
+    fornFieldsRow,
     btnSave
   );
   container.append(formCard);
@@ -3784,6 +3776,7 @@ function renderAdminProdutos(container) {
   }
 
   for (const p of list) {
+    const sub = getSubgrupo(p);
     const btnDelProd = el("button", {
       type: "button",
       class: "btn btn-danger btn-sm",
@@ -3802,7 +3795,7 @@ function renderAdminProdutos(container) {
             })
           ]),
           el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
-            el("span", { class: "badge badge-info", text: getSubgrupo(p) }),
+            el("span", { class: "badge badge-info", text: `${getSubgrupoEmoji(sub)} ${sub}` }),
             btnDelProd
           ])
         ])
@@ -4000,7 +3993,6 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
     ])
   ]);
 
-  // Gráfico em PIZZA para o cartão
   const canvasEl = el("canvas", { id: "chart-cartao-pizza", style: "max-height: 290px;" });
   const chartCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "🥧 Gráfico em Pizza — Cartão (Entrada, Saída e Saldo)" }),
@@ -4054,10 +4046,9 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
   container.append(movCard);
 }
 
-// Dívidas e Obrigações do Admin (IPVA, IPTU, 13º, Cartão etc.)
 function renderAdminDividasSection(container) {
   const formCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "📌 Cadastrar Dívida / Obrigação (IPVA, IPTU, 13º, Cartão...)" })
+    el("h3", { class: "card-title", text: "📌 Cadastrar Dívida / Obrigação" })
   ]);
 
   const titInp = el("input", { type: "text", placeholder: "Ex: IPVA Moto, IPTU Loja, 13º Funcionário, Fatura Cartão" });
@@ -4136,7 +4127,6 @@ function renderAdminDividasSection(container) {
   );
   container.append(formCard);
 
-  // Lista de dívidas com atualização rápida de pagamento/status
   const listCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "📋 Dívidas e Obrigações Cadastradas" })
   ]);
@@ -4174,7 +4164,6 @@ function renderAdminDividasSection(container) {
                   d.id
                 );
 
-                // Se recorrente e foi quitada, cria automaticamente a próxima ocorrência
                 if (novoStatus === "PAGO" && d.recorrencia && d.recorrencia !== "UNICA") {
                   const base = new Date(`${String(d.data_vencimento).slice(0, 10)}T12:00:00`);
                   if (d.recorrencia === "MENSAL") base.setMonth(base.getMonth() + 1);
@@ -4260,7 +4249,6 @@ function renderAdminFinanceiro(container) {
   const totalEntradas = entCartao + entPix + entDinheiro;
   const totalSaidas = saiCartao + saiPix + saiDinheiro;
 
-  // Saídas divididas por categoria
   const saidaFuncionarios = allMovs
     .filter((m) => m.tipo === "SAIDA" && m.categoriaSaida === "FUNCIONARIOS")
     .reduce((acc, m) => acc + m.valor, 0);
@@ -4283,12 +4271,11 @@ function renderAdminFinanceiro(container) {
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "💰 Financeiro, Caixa, Gráficos & Dívidas" }),
-        el("p", { class: "page-subtitle", text: "Filtre por data ou período para acompanhar entradas, saídas detalhadas e dívidas" })
+        el("p", { class: "page-subtitle", text: "Filtre por data ou período específico para acompanhar entradas, saídas detalhadas e dívidas" })
       ])
     ])
   );
 
-  // Filtro de Data ou Período Específico
   const periodCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "📅 Filtrar por Data ou Período Específico" })
   ]);
@@ -4352,7 +4339,6 @@ function renderAdminFinanceiro(container) {
   );
   container.append(periodCard);
 
-  // Sub-abas do financeiro
   const moneyTabs = [
     { id: "resumo", label: "📊 Resumo & Gráficos" },
     { id: "caixa", label: "🧾 Fechamento de Caixa" },
@@ -4378,7 +4364,6 @@ function renderAdminFinanceiro(container) {
   }
   container.append(subNav);
 
-  // Formulário de Fechamento de Caixa
   if (state.financeSubTab === "caixa") {
     const hoje = new Date().toISOString().slice(0, 10);
     const caixaCard = el("div", { class: "card" }, [
@@ -4447,7 +4432,6 @@ function renderAdminFinanceiro(container) {
     );
     container.append(caixaCard);
 
-    // Gráfico de Barras Empilhadas para Fechamento de Caixa por meio
     const canvasCaixa = el("canvas", { id: "chart-caixa-meios", style: "max-height:260px;" });
     const chartCaixaCard = el("div", { class: "card" }, [
       el("h3", { class: "card-title", text: "📊 Gráfico — Entradas por Meio de Pagamento" }),
@@ -4517,9 +4501,6 @@ function renderAdminFinanceiro(container) {
       ])
     );
 
-    // Gráficos do Resumo Geral:
-    // 1) Rosca (Doughnut) de Distribuição das Saídas
-    // 2) Barras Comparativas Entradas vs Saídas por Meio
     const chartsGrid = el("div", { class: "grid-2" });
     const canvasSaidas = el("canvas", { id: "chart-saidas-cat", style: "max-height:270px;" });
     const canvasMeios = el("canvas", { id: "chart-meios-comp", style: "max-height:270px;" });
@@ -4568,7 +4549,6 @@ function renderAdminFinanceiro(container) {
   } else if (state.financeSubTab === "dividas") {
     renderAdminDividasSection(container);
   } else {
-    // Dinheiro ou PIX com gráfico de linha/barra de evolução
     const filteredMovs = allMovs.filter((m) => m.metodo === state.financeSubTab);
     const tabNames = { pix: "PIX", dinheiro: "Dinheiro" };
     const ent = sumBy(state.financeSubTab, "ENTRADA");
@@ -4635,15 +4615,13 @@ function renderAdminFinanceiro(container) {
   }
 }
 
-// ==================== ABA ADMIN: CONFIG (TEMA + MINHA CONTA + CADASTRAR FUNCIONÁRIOS + PRAZO) ====================
+// ==================== ABA ADMIN: CONFIG ====================
 function renderAdminConfig(container) {
-  const currentTheme = localStorage.getItem(THEME_KEY) || "system";
-
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
         el("h2", { class: "page-title", text: "⚙️ Configurações, Equipe e Conta" }),
-        el("p", { class: "page-subtitle", text: "Tema, cadastro de funcionários/equipe, regras de pagamento e prazos" })
+        el("p", { class: "page-subtitle", text: "Cadastro de funcionários/equipe, regras de pagamento e prazos" })
       ]),
       el("button", {
         type: "button",
@@ -4658,23 +4636,6 @@ function renderAdminConfig(container) {
     ])
   );
 
-  // 1. Modo Escuro / Claro / Sistema
-  const themeCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "🎨 Aparência (Modo Claro / Escuro / Sistema)" })
-  ]);
-  const themeSel = el("select", {}, [
-    el("option", { value: "system", text: "Automático (Adaptar ao sistema do dispositivo)", selected: currentTheme === "system" }),
-    el("option", { value: "light", text: "Modo Claro", selected: currentTheme === "light" }),
-    el("option", { value: "dark", text: "Modo Escuro", selected: currentTheme === "dark" })
-  ]);
-  themeSel.addEventListener("change", (e) => {
-    applyTheme(e.target.value);
-    showToast("Tema atualizado!", "success");
-  });
-  themeCard.append(formField("Modo de Exibição", themeSel));
-  container.append(themeCard);
-
-  // 2. Cadastrar Funcionários / Equipe (movido para Config conforme solicitado)
   const cadCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "➕ Cadastrar Funcionário / Membro da Equipe" })
   ]);
@@ -4767,7 +4728,6 @@ function renderAdminConfig(container) {
   );
   container.append(cadCard);
 
-  // 3. Prazo de Alerta de Conferência Desatualizada (sem "(!)")
   const diasCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "Prazo de Alerta de Conferência Desatualizada" })
   ]);
@@ -4793,7 +4753,6 @@ function renderAdminConfig(container) {
 
 // ==================== INICIALIZAÇÃO ====================
 async function init() {
-  injectMinimalThemeStyles();
   applyTheme();
   registerSW();
   const { data } = await supabase.auth.getSession();
