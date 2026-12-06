@@ -926,6 +926,110 @@ function renderMain() {
   renderAdminHub(container);
 }
 
+// ==================== EDITAR USUÁRIO (LÁPIS DO ADMIN) ====================
+function abrirModalEditarUsuario(u) {
+  openModal(`✏️ Editar Usuário — ${getUserDisplayName(u)}`, (body) => {
+    const nomeInp = el("input", { type: "text", value: u.nome_completo || "" });
+    const userInp = el("input", { type: "text", value: u.username || "" });
+    const roleSel = el("select", {}, [
+      el("option", { value: "funcionario", text: "Funcionário", selected: u.perfil === "funcionario" }),
+      el("option", { value: "comprador", text: "Comprador", selected: u.perfil === "comprador" }),
+      el("option", { value: "admin", text: "Administrador", selected: u.perfil === "admin" })
+    ]);
+    const wppInp = el("input", { type: "tel", value: u.telefone_wpp || "", placeholder: "Ex: 73999999999" });
+    const ativoSel = el("select", {}, [
+      el("option", { value: "true", text: "Ativo", selected: u.ativo !== false }),
+      el("option", { value: "false", text: "Inativo (Bloqueado)", selected: u.ativo === false })
+    ]);
+    const formaSalSel = el("select", {}, [
+      el("option", { value: "SALARIO_MINIMO", text: "Salário Mínimo", selected: u.forma_pagamento_salario === "SALARIO_MINIMO" }),
+      el("option", { value: "QUINZENAL", text: "Quinzenal", selected: u.forma_pagamento_salario === "QUINZENAL" }),
+      el("option", { value: "DIARIA", text: "Diária", selected: u.forma_pagamento_salario === "DIARIA" }),
+      el("option", { value: "MENSAL_FIXO", text: "Mensal Fixo", selected: u.forma_pagamento_salario === "MENSAL_FIXO" })
+    ]);
+    const valBaseInp = createMoneyInput({ value: u.valor_base_pagamento || 0, placeholder: "0,00" });
+    const recFields = buildRecorrenciaFields(`edit-user-${u.id}`, u);
+
+    const btnSalvar = el("button", {
+      type: "button",
+      class: "btn btn-success btn-block",
+      text: "✓ Salvar Alterações",
+      onClick: async () => {
+        const novoNome = nomeInp.value.trim();
+        const novoLogin = userInp.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
+        if (!novoNome || !novoLogin) {
+          showToast("Informe o nome e o login.", "error");
+          return;
+        }
+
+        if (u.id === state.profile.id && novoLogin !== state.profile.username) {
+          const { error: authErr } = await supabase.auth.updateUser({
+            email: `${novoLogin}${INTERNAL_EMAIL_DOMAIN}`
+          });
+          if (authErr) {
+            showToast(`Erro ao atualizar login no Auth: ${authErr.message}`, "error");
+            return;
+          }
+        }
+
+        const recData = recFields.getValues();
+        const isAtivo = ativoSel.value === "true";
+        const { error } = await safeDbUpdate(
+          "usuarios",
+          {
+            nome_completo: novoNome,
+            username: novoLogin,
+            perfil: roleSel.value,
+            telefone_wpp: normalizePhoneBR(wppInp.value) || null,
+            forma_pagamento_salario: formaSalSel.value,
+            valor_base_pagamento: parseMoneyInput(valBaseInp.value),
+            ...recData,
+            ativo: isAtivo
+          },
+          "id",
+          u.id
+        );
+
+        if (error) {
+          showToast(`Erro ao salvar usuário: ${error.message}`, "error");
+          return;
+        }
+
+        if (u.id === state.profile.id) {
+          state.profile.nome_completo = novoNome;
+          state.profile.username = novoLogin;
+          state.profile.perfil = roleSel.value;
+          const roleLabel = { admin: "Administrador", comprador: "Comprador", funcionario: "Funcionário" }[roleSel.value] || roleSel.value;
+          $("#user-badge").textContent = `${novoNome} • ${roleLabel}`;
+        }
+
+        closeModal();
+        showToast("Informações do usuário atualizadas!", "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    body.append(
+      el("div", { class: "grid-2" }, [
+        formField("Nome completo", nomeInp, { required: true }),
+        formField("Login de acesso", userInp, { required: true })
+      ]),
+      el("div", { class: "grid-3" }, [
+        formField("Perfil", roleSel),
+        formField("WhatsApp", wppInp),
+        formField("Status", ativoSel)
+      ]),
+      el("div", { class: "grid-2" }, [
+        formField("Forma de Pagamento", formaSalSel),
+        formField("Valor Base (R$)", valBaseInp)
+      ]),
+      recFields.wrapper,
+      btnSalvar
+    );
+  });
+}
+
 // ==================== MINHA CONTA (SOMENTE ADMIN PODE ALTERAR DADOS DO USUÁRIO) ====================
 function renderMinhaConta(container) {
   const prof = state.profile;
@@ -970,7 +1074,6 @@ function renderMinhaConta(container) {
     return;
   }
 
-  // Somente admin pode alterar dados cadastrais e senha
   const dadosCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "✏️ Alterar Nome e Login (Admin)" })
   ]);
@@ -1075,6 +1178,67 @@ function renderMinhaConta(container) {
     btnSalvarSenha
   );
   container.append(passCard);
+}
+
+// ==================== MODAL RÁPIDO PARA ADICIONAR DÍVIDA ====================
+function abrirModalAdicionarDivida() {
+  openModal("📌 Adicionar Dívida", (body) => {
+    const descInp = el("input", { type: "text", placeholder: "Ex: Aluguel, Energia, IPVA, Empréstimo" });
+    const dtVencInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
+    const recSel = el("select", {}, [
+      el("option", { value: "UNICA", text: "Única (Não se repete)" }),
+      el("option", { value: "SEMANAL", text: "Semanal" }),
+      el("option", { value: "QUINZENAL", text: "Quinzenal" }),
+      el("option", { value: "MENSAL", text: "Mensal" }),
+      el("option", { value: "ANUAL", text: "Anual" })
+    ]);
+    const valInp = createMoneyInput({ placeholder: "0,00" });
+
+    const btnSalvar = el("button", {
+      type: "button",
+      class: "btn btn-primary btn-block",
+      text: "✓ Salvar Dívida",
+      onClick: async () => {
+        const titulo = descInp.value.trim();
+        const valorTotal = parseMoneyInput(valInp.value);
+        if (!titulo || valorTotal <= 0) {
+          showToast("Informe a descrição e o valor da dívida.", "error");
+          return;
+        }
+
+        const { error } = await safeDbInsert("dividas_admin", {
+          titulo,
+          valor_total: valorTotal,
+          valor_pago: 0,
+          data_vencimento: dtVencInp.value || new Date().toISOString().slice(0, 10),
+          recorrencia: recSel.value,
+          status: "NAO_PAGO",
+          criado_por: state.profile.id
+        });
+
+        if (error) {
+          showToast(`Erro ao salvar dívida: ${error.message}`, "error");
+          return;
+        }
+
+        closeModal();
+        showToast("Dívida adicionada!", "success");
+        await loadAllData();
+        renderNav();
+        renderMain();
+      }
+    });
+
+    body.append(
+      formField("Descrição", descInp, { required: true }),
+      el("div", { class: "grid-3" }, [
+        formField("Data de Pagamento", dtVencInp, { required: true }),
+        formField("Frequência", recSel),
+        formField("Valor (R$)", valInp, { required: true })
+      ]),
+      btnSalvar
+    );
+  });
 }
 
 // ==================== AÇÕES DE ESTOQUE, CONFERÊNCIA & EXCLUSÃO ====================
@@ -2363,6 +2527,12 @@ function renderAdminHub(container) {
       el("div", { style: "display:flex; gap:0.45rem; flex-wrap:wrap;" }, [
         el("button", {
           type: "button",
+          class: "btn btn-danger btn-sm",
+          text: "+ Adicionar Dívida",
+          onClick: () => abrirModalAdicionarDivida()
+        }),
+        el("button", {
+          type: "button",
           class: "btn btn-primary btn-sm",
           text: "🛒 Compra em Mercado",
           onClick: () => {
@@ -2776,22 +2946,24 @@ function buildRecorrenciaFields(prefix, initial = {}) {
   const wrapDiaMes = formField("Dia do mês (1 a 28)", diaMesInp);
   const wrapDiaSem = formField("Dia da semana", diaSemSel);
 
-  const syncVisibility = () => {
+  const syncVisibility = (updateDate = false) => {
     const v = recSel.value;
     wrapDiaMes.classList.toggle("hidden", v !== "MENSAL_DIA");
     wrapDiaSem.classList.toggle("hidden", v !== "SEMANAL");
-    const autoNext = computeNextPaymentDate({
-      recorrencia: v,
-      diaMes: diaMesInp.value,
-      diaSemana: diaSemSel.value
-    });
-    if (autoNext) proxDataInp.value = autoNext;
+    if (updateDate || !proxDataInp.value) {
+      const autoNext = computeNextPaymentDate({
+        recorrencia: v,
+        diaMes: diaMesInp.value,
+        diaSemana: diaSemSel.value
+      });
+      if (autoNext) proxDataInp.value = autoNext;
+    }
   };
 
-  recSel.addEventListener("change", syncVisibility);
-  diaMesInp.addEventListener("input", syncVisibility);
-  diaSemSel.addEventListener("change", syncVisibility);
-  syncVisibility();
+  recSel.addEventListener("change", () => syncVisibility(true));
+  diaMesInp.addEventListener("input", () => syncVisibility(true));
+  diaSemSel.addEventListener("change", () => syncVisibility(true));
+  syncVisibility(false);
 
   const wrapper = el("div", { class: "grid-3" }, [
     formField("Frequência de Pagamento", recSel),
@@ -3254,6 +3426,15 @@ function renderAdminFuncionariosPainel(container) {
     const uVales = uValesList.reduce((a, b) => a + Number(b.valor || 0), 0);
     const uFaltas = state.faltas.filter((f) => f.usuario_id === u.id).length;
 
+    const btnEditUser = el("button", {
+      type: "button",
+      class: "btn btn-outline btn-sm",
+      title: `Editar ${getUserDisplayName(u)}`,
+      "aria-label": `Editar ${getUserDisplayName(u)}`,
+      text: "✏️",
+      onClick: () => abrirModalEditarUsuario(u)
+    });
+
     resumoCard.append(
       el("div", { class: "item-row" }, [
         el("div", { class: "item-top" }, [
@@ -3272,7 +3453,8 @@ function renderAdminFuncionariosPainel(container) {
               class: "btn btn-success btn-sm",
               text: "💵 Pagar Funcionário",
               onClick: () => abrirModalPagarFuncionario(u, uValesList)
-            })
+            }),
+            btnEditUser
           ])
         ])
       ])
@@ -3626,7 +3808,6 @@ function renderAdminProdutos(container) {
   const minInp = el("input", { type: "number", step: "any", min: "0", value: "5" });
   const qtdInp = el("input", { type: "number", step: "any", min: "0", value: "0" });
 
-  // Opção que ativa os campos dependentes de fornecedor
   const temFornecedorChkId = nextFieldId("tem-fornecedor");
   const temFornecedorChk = el("input", {
     id: temFornecedorChkId,
@@ -4057,9 +4238,10 @@ function renderAdminDividasSection(container) {
   const dtVencInp = el("input", { type: "date", value: new Date().toISOString().slice(0, 10) });
   const recSel = el("select", {}, [
     el("option", { value: "UNICA", text: "Única (Não se repete)" }),
-    el("option", { value: "MENSAL", text: "Todo mês (Mensal)" }),
-    el("option", { value: "ANUAL", text: "Todo ano (Anual)" }),
-    el("option", { value: "SEMANAL", text: "Toda semana (Semanal)" })
+    el("option", { value: "SEMANAL", text: "Semanal" }),
+    el("option", { value: "QUINZENAL", text: "Quinzenal" }),
+    el("option", { value: "MENSAL", text: "Mensal" }),
+    el("option", { value: "ANUAL", text: "Anual" })
   ]);
   const statusSel = el("select", {}, [
     el("option", { value: "NAO_PAGO", text: "Não Pago" }),
@@ -4118,8 +4300,8 @@ function renderAdminDividasSection(container) {
       formField("Já Pago (R$)", valPagoInp)
     ]),
     el("div", { class: "grid-3" }, [
-      formField("Data de Vencimento", dtVencInp, { required: true }),
-      formField("Recorrência", recSel),
+      formField("Data de Pagamento", dtVencInp, { required: true }),
+      formField("Frequência", recSel),
       formField("Status", statusSel)
     ]),
     formField("Observação", obsInp),
@@ -4167,8 +4349,9 @@ function renderAdminDividasSection(container) {
                 if (novoStatus === "PAGO" && d.recorrencia && d.recorrencia !== "UNICA") {
                   const base = new Date(`${String(d.data_vencimento).slice(0, 10)}T12:00:00`);
                   if (d.recorrencia === "MENSAL") base.setMonth(base.getMonth() + 1);
-                  else if (d.recorrencia === "ANUAL") base.setFullYear(base.getFullYear() + 1);
+                  else if (d.recorrencia === "QUINZENAL") base.setDate(base.getDate() + 14);
                   else if (d.recorrencia === "SEMANAL") base.setDate(base.getDate() + 7);
+                  else if (d.recorrencia === "ANUAL") base.setFullYear(base.getFullYear() + 1);
 
                   await safeDbInsert("dividas_admin", {
                     titulo: d.titulo,
@@ -4211,7 +4394,7 @@ function renderAdminDividasSection(container) {
               el("strong", { text: `${d.titulo} • ${formatMoney(tot)}` }),
               el("div", {
                 class: "page-subtitle",
-                text: `Vencimento: ${formatDateBR(d.data_vencimento)} • Recorrência: ${d.recorrencia} • Pago: ${formatMoney(pago)} • Resta: ${formatMoney(restante)}`
+                text: `Vencimento: ${formatDateBR(d.data_vencimento)} • Frequência: ${d.recorrencia} • Pago: ${formatMoney(pago)} • Resta: ${formatMoney(restante)}`
               })
             ]),
             el("div", { style: "display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;" }, [
@@ -4727,6 +4910,40 @@ function renderAdminConfig(container) {
     btnCriarUser
   );
   container.append(cadCard);
+
+  const equipeCard = el("div", { class: "card" }, [
+    el("h3", { class: "card-title", text: "👥 Usuários Cadastrados (Clique no lápis para editar)" })
+  ]);
+  for (const u of state.usuarios) {
+    equipeCard.append(
+      el("div", { class: "item-row" }, [
+        el("div", { class: "item-top" }, [
+          el("div", {}, [
+            el("strong", { text: getUserDisplayName(u) }),
+            el("div", {
+              class: "page-subtitle",
+              text: `Login: ${u.username || "—"} • Perfil: ${u.perfil || "—"} • Base: ${formatMoney(u.valor_base_pagamento || 0)}`
+            })
+          ]),
+          el("div", { style: "display:flex; gap:0.4rem; align-items:center;" }, [
+            el("span", {
+              class: `badge ${u.ativo === false ? "badge-danger" : "badge-success"}`,
+              text: u.ativo === false ? "Inativo" : "Ativo"
+            }),
+            el("button", {
+              type: "button",
+              class: "btn btn-outline btn-sm",
+              title: `Editar ${getUserDisplayName(u)}`,
+              "aria-label": `Editar ${getUserDisplayName(u)}`,
+              text: "✏️",
+              onClick: () => abrirModalEditarUsuario(u)
+            })
+          ])
+        ])
+      ])
+    );
+  }
+  container.append(equipeCard);
 
   const diasCard = el("div", { class: "card" }, [
     el("h3", { class: "card-title", text: "Prazo de Alerta de Conferência Desatualizada" })
