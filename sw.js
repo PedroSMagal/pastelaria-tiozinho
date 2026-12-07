@@ -52,3 +52,33 @@ self.addEventListener("notificationclick", (event) => {
     })
   );
 });
+
+self.addEventListener("message", (event) => {
+  const data = event.data;
+  if (data && data.type === "NOTIFY") {
+    event.waitUntil(
+      self.registration.showNotification(data.title || "Pastelaria do Tiozinho", {
+        body: data.body || "",
+        icon: "./logo.png",
+        badge: "./logo.png",
+        vibrate: [200, 100, 200]
+      })
+    );
+  }
+});
+
+self.addEventListener("push", (event) => {
+  const payload = event.data ? event.data.json() : {};
+  const title = payload.title || "Pastelaria do Tiozinho";
+  const body = payload.body || "Nova atualização na equipe.";
+
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      icon: "./logo.png",
+      badge: "./logo.png",
+      data: { url: payload.url || "./" }
+    })
+  );
+});
+

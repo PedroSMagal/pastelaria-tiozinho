@@ -829,7 +829,11 @@ function compressImageFile(file, maxWidth = 340, quality = 0.48) {
 function getCurrentPositionPromise() {
   return new Promise((resolve) => {
     if (!("geolocation" in navigator)) {
-      resolve(null);
+      resolve({ error: "Geolocalização não suportada neste dispositivo." });
+      return;
+    }
+    if (!window.isSecureContext && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
+      resolve({ error: "A localização exige acesso via HTTPS." });
       return;
     }
     navigator.geolocation.getCurrentPosition(
@@ -839,8 +843,15 @@ function getCurrentPositionPromise() {
           longitude: pos.coords.longitude,
           precisao: pos.coords.accuracy
         }),
-      () => resolve(null),
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+      (err) => {
+        const msgs = {
+          1: "Permissão de localização negada. Ative o GPS e permita o acesso no navegador.",
+          2: "Localização indisponível no momento. Verifique o sinal do GPS.",
+          3: "Tempo esgotado ao buscar localização GPS."
+        };
+        resolve({ error: msgs[err?.code] || "Não foi possível obter localização GPS." });
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
     );
   });
 }
@@ -1002,7 +1013,40 @@ function subscribeRealtime() {
         await loadAllData();
         renderNav();
         renderMain();
-        triggerDeviceNotification(msg.titulo || "Novo aviso da Pastelaria", msg.conteudo || "");
+        triggerDeviceNotification(msg.titulo || "📢 Novo aviso da Pastelaria", msg.conteudo || "");
+      }
+    })
+    .on("postgres_changes", { event: "INSERT", schema: "public", table: "escalas_folga" }, async (payload) => {
+      const folga = payload.new;
+      const uid = state.profile?.id;
+      if (folga.usuario_id === uid) {
+        await loadAllData();
+        renderNav();
+        renderMain();
+        const diaSem = getWeekdayNameBR(folga.data_folga);
+        const obsTxt = folga.observacao ? ` (${folga.observacao})` : "";
+        triggerDeviceNotification(
+          "🗓️ Nova Folga Programada",
+          `Sua folga foi marcada para ${formatDateBR(folga.data_folga)}${diaSem ? ` (${diaSem})` : ""}${obsTxt}.`
+        );
+      }
+    })
+    .on("postgres_changes", { event: "INSERT", schema: "public", table: "pagamentos_funcionarios" }, async (payload) => {
+      const pg = payload.new;
+      const uid = state.profile?.id;
+      if (pg.usuario_id === uid) {
+        await loadAllData();
+        renderNav();
+        renderMain();
+        const isVale = String(pg.tipo_pagamento || "").toUpperCase() === "VALE";
+        const isMassa = String(pg.tipo_pagamento || "").toUpperCase() === "MASSA_TERCEIRIZADA";
+        const titulo = isVale
+          ? "💸 Vale / Adiantamento Registrado"
+          : isMassa
+            ? "🫓 Pagamento de Massas Registrado"
+            : "💰 Pagamento Registrado";
+        const corpo = `${formatMoney(pg.valor)}${pg.forma_pagamento ? ` via ${pg.forma_pagamento}` : ""}${pg.observacao ? ` • ${pg.observacao}` : ""}`;
+        triggerDeviceNotification(titulo, corpo);
       }
     })
     .on("postgres_changes", { event: "*", schema: "public", table: "pedidos_fornecedor" }, async () => {
@@ -1100,6 +1144,16 @@ async function handleAuthenticated(session) {
   updateNotifyBtn();
   renderNav();
   renderMain();
+
+  if (state.profile.perfil !== "admin") {
+    const unreadMsgs = getUnreadMessagesCount();
+    if (unreadMsgs > 0) {
+      triggerDeviceNotification(
+        "📢 Avisos não lidos",
+        `Você tem ${unreadMsgs} mensagem(ns) ou aviso(s) pendente(s) na aba Mensagens & Folgas.`
+      );
+    }
+  }
 }
 
 // ==================== NAVEGAÇÃO POR PERFIL ====================
@@ -2367,7 +2421,7 @@ function renderFuncPontoEntrada(container) {
         el("div", {
           class: "stat-value",
           style: `font-size:1.1rem; color:${registroSaidaHoje ? "var(--success)" : "var(--warning)"};`,
-          text: registroSaidaHoje ? `✓ ${formatDateTime(registroEntradaHoje.criado_em)}` : "Pendente"
+          text: registroSaidaHoje ? `✓ ${formatDateTime(registroSaidaHoje.criado_em)}` : "Pendente"
         })
       ])
     ])
@@ -2418,11 +2472,13 @@ function renderFuncPontoEntrada(container) {
         previewImg.classList.remove("hidden");
 
         statusGeo.textContent = "📍 Obtendo localização GPS...";
-        geoCoords = await getCurrentPositionPromise();
-        if (geoCoords) {
-          statusGeo.textContent = `📍 Localização capturada (${geoCoords.latitude.toFixed(5)}, ${geoCoords.longitude.toFixed(5)})`;
+        const geoRes = await getCurrentPositionPromise();
+        if (geoRes && !geoRes.error && typeof geoRes.latitude === "number") {
+          geoCoords = geoRes;
+          statusGeo.textContent = `📍 Localização capturada (${geoCoords.latitude.toFixed(5)}, ${geoCoords.longitude.toFixed(5)} • ±${Math.round(geoCoords.precisao || 0)}m)`;
         } else {
-          statusGeo.textContent = "📍 Não foi possível obter GPS exato (verifique permissão de localização).";
+          geoCoords = null;
+          statusGeo.textContent = `⚠️ ${geoRes?.error || "Não foi possível obter GPS exato (verifique permissão de localização)."}`;
         }
       } catch (err) {
         showToast(err.message || "Erro ao processar foto.", "error");
@@ -2440,7 +2496,12 @@ function renderFuncPontoEntrada(container) {
         }
 
         if (!geoCoords) {
-          geoCoords = await getCurrentPositionPromise();
+          const geoRetry = await getCurrentPositionPromise();
+          if (geoRetry && !geoRetry.error && typeof geoRetry.latitude === "number") {
+            geoCoords = geoRetry;
+          } else if (geoRetry?.error) {
+            showToast(geoRetry.error, "warning");
+          }
         }
 
         const nowIso = new Date().toISOString();
