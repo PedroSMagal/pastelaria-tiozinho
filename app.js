@@ -152,6 +152,7 @@ const state = {
   staleDays: getSavedStaleDays(),
   alertPrefs: getAlertPrefs(),
   cardMachines: getCardMachines(),
+  cartoesCompra: [],
   produtos: [],
   necessidadesCompra: [],
   categorias: [],
@@ -1018,6 +1019,7 @@ async function loadAllData() {
     compras,
     conferencias,
     formasPagamento,
+    cartoesCompra,
     fechamentosCaixa,
     usuarios
   ] = await Promise.all([
@@ -1040,6 +1042,7 @@ async function loadAllData() {
     safeSelect("compras", "criado_em", false),
     safeSelect("conferencias", "criado_em", false),
     safeSelect("formas_pagamento", "nome", true),
+    safeSelect("cartoes_compra", "nome", true),
     safeSelect("fechamentos_caixa", "data_fim", false),
     safeSelect("usuarios", "nome_completo", true)
   ]);
@@ -1063,6 +1066,7 @@ async function loadAllData() {
   state.compras = compras;
   state.conferencias = conferencias;
   state.formasPagamento = formasPagamento;
+  state.cartoesCompra = cartoesCompra;
   state.fechamentosCaixa = fechamentosCaixa;
   state.usuarios = usuarios;
 }
@@ -3470,7 +3474,13 @@ function renderCompradorLista(container, { onlyLow = false, onlyShoppingList = f
     el("option", { value: "PIX", text: "PIX" }),
     el("option", { value: "Cartão", text: "Cartão" }),
     el("option", { value: "Dinheiro", text: "Dinheiro" }),
-    ...state.formasPagamento.map((fp) => el("option", { value: fp.nome, text: fp.nome }))
+    ...state.formasPagamento.map((fp) => el("option", { value: fp.nome, text: fp.nome })),
+    ...state.cartoesCompra
+      .filter((cartao) => cartao.ativo !== false)
+      .map((cartao) => el("option", {
+        value: `CARTAO:${cartao.id}`,
+        text: `💳 ${cartao.nome}${cartao.ultimos_quatro ? ` • final ${cartao.ultimos_quatro}` : ""} (${cartao.tipo === "CREDITO" ? "Crédito" : "Débito"})`
+      }))
   ]);
 
   const parcelasSelect = el("select", { style: "font-size:1.05rem;" }, [
@@ -3480,6 +3490,16 @@ function renderCompradorLista(container, { onlyLow = false, onlyShoppingList = f
       return el("option", { value: String(n), text: `${n}x` });
     })
   ]);
+
+  pgtoSelect.addEventListener("change", () => {
+    const selecionado = pgtoSelect.value;
+    const cartao = selecionado.startsWith("CARTAO:")
+      ? state.cartoesCompra.find((item) => item.id === selecionado.slice("CARTAO:".length))
+      : null;
+    const debito = cartao?.tipo === "DEBITO";
+    parcelasSelect.disabled = Boolean(debito);
+    if (debito) parcelasSelect.value = "1";
+  });
 
   const btnFinalizar = el("button", {
     type: "button",
@@ -3505,7 +3525,17 @@ function renderCompradorLista(container, { onlyLow = false, onlyShoppingList = f
       const localEl = $("#compra-local-select");
       const localId = localEl?.value || null;
       const localNome = localEl?.selectedOptions?.[0]?.getAttribute("data-nome") || null;
-      const metodoEscolhido = pgtoSelect.value || "PIX";
+      const metodoSelecionado = pgtoSelect.value || "PIX";
+      const cartaoEscolhido = metodoSelecionado.startsWith("CARTAO:")
+        ? state.cartoesCompra.find((cartao) => cartao.id === metodoSelecionado.slice("CARTAO:".length) && cartao.ativo !== false)
+        : null;
+      if (metodoSelecionado.startsWith("CARTAO:") && !cartaoEscolhido) {
+        showToast("Este cartão não está mais disponível. Atualize a lista e tente novamente.", "error");
+        return;
+      }
+      const metodoEscolhido = cartaoEscolhido
+        ? `Cartão ${cartaoEscolhido.nome}${cartaoEscolhido.ultimos_quatro ? ` • final ${cartaoEscolhido.ultimos_quatro}` : ""} (${cartaoEscolhido.tipo === "CREDITO" ? "Crédito" : "Débito"})`
+        : metodoSelecionado;
       const qtdParcelas = Number(parcelasSelect.value || 1);
 
       const ok = await confirmAction({
@@ -6011,6 +6041,100 @@ function renderAdminConfig(container) {
     })
   );
 
+  // 2b. Cartões usados em compras de mercado
+  const cartaoNomeInp = el("input", { type: "text", maxlength: "40", placeholder: "Ex: Nubank da loja" });
+  const cartaoTipoSelect = el("select", {}, [
+    el("option", { value: "CREDITO", text: "Crédito" }),
+    el("option", { value: "DEBITO", text: "Débito" })
+  ]);
+  const cartaoFinalInp = el("input", {
+    type: "text",
+    inputmode: "numeric",
+    maxlength: "4",
+    pattern: "[0-9]{4}",
+    placeholder: "Opcional"
+  });
+  const btnAddCartaoCompra = el("button", {
+    type: "button",
+    class: "btn btn-primary",
+    text: "+ Cadastrar Cartão",
+    onClick: async () => {
+      const nome = cartaoNomeInp.value.trim();
+      const ultimosQuatro = cartaoFinalInp.value.trim();
+      if (!nome) {
+        showToast("Digite um nome para identificar o cartão.", "error");
+        return;
+      }
+      if (ultimosQuatro && !/^\d{4}$/.test(ultimosQuatro)) {
+        showToast("Informe somente os quatro últimos dígitos do cartão.", "error");
+        return;
+      }
+      const { error } = await safeDbInsert("cartoes_compra", {
+        nome,
+        tipo: cartaoTipoSelect.value,
+        ultimos_quatro: ultimosQuatro || null,
+        ativo: true,
+        criado_por: state.profile.id
+      });
+      if (error) {
+        showToast(`Erro ao cadastrar cartão: ${error.message}`, "error");
+        return;
+      }
+      cartaoNomeInp.value = "";
+      cartaoFinalInp.value = "";
+      showToast(`Cartão "${nome}" cadastrado.`, "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
+
+  const cartoesCompraNodes = state.cartoesCompra.length
+    ? state.cartoesCompra.map((cartao) => el("div", { class: "item-row" }, [
+        el("div", { class: "item-top" }, [
+          el("div", {}, [
+            el("strong", { text: `💳 ${cartao.nome}${cartao.ultimos_quatro ? ` • final ${cartao.ultimos_quatro}` : ""}` }),
+            el("div", { class: "page-subtitle", text: `${cartao.tipo === "CREDITO" ? "Crédito" : "Débito"} • ${cartao.ativo === false ? "Inativo" : "Disponível nas compras"}` })
+          ]),
+          cartao.ativo !== false
+            ? el("button", {
+                type: "button",
+                class: "btn btn-outline btn-sm",
+                text: "Desativar",
+                onClick: async () => {
+                  const { error } = await safeDbUpdate("cartoes_compra", { ativo: false }, "id", cartao.id);
+                  if (error) {
+                    showToast(`Erro ao desativar cartão: ${error.message}`, "error");
+                    return;
+                  }
+                  showToast(`Cartão "${cartao.nome}" desativado.`, "info");
+                  await loadAllData();
+                  renderMain();
+                }
+              })
+            : null
+        ])
+      ]))
+    : [el("p", { class: "page-subtitle", text: "Nenhum cartão cadastrado." })];
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-cfg-cartoes-compra",
+      title: "💳 Cartões para Compras de Mercado",
+      subtitle: "Cadastre identificadores para selecionar ao finalizar uma compra",
+      badgeText: `${state.cartoesCompra.filter((cartao) => cartao.ativo !== false).length} ativo(s)`,
+      badgeClass: "badge-info",
+      children: [
+        el("div", { class: "grid-3", style: "align-items:end;" }, [
+          formField("Nome para identificar", cartaoNomeInp, { required: true }),
+          formField("Tipo", cartaoTipoSelect),
+          formField("Final do cartão (opcional)", cartaoFinalInp, { helpText: "Somente os últimos 4 dígitos. Nunca informe o número completo ou código de segurança." })
+        ]),
+        btnAddCartaoCompra,
+        ...cartoesCompraNodes
+      ]
+    })
+  );
+
   // 3. Cadastrar Novo Usuário
   const uNome = el("input", { type: "text", placeholder: "Nome completo" });
   const uUser = el("input", { type: "text", placeholder: "Ex: joao" });
@@ -6166,7 +6290,7 @@ function renderAdminConfig(container) {
     })
   );
 
-  // 5. Conferência & Limpeza de Dados
+  // 5. Conferência de Estoque
   const diasInput = el("input", { type: "number", min: "1", max: "90", value: String(state.staleDays) });
   const btnSaveDias = el("button", {
     type: "button",
@@ -6181,88 +6305,16 @@ function renderAdminConfig(container) {
     }
   });
 
-  const btnLimparFotos90d = el("button", {
-    type: "button",
-    class: "btn btn-outline",
-    text: "🧹 Apagar Fotos de Ponto (+90 dias)",
-    onClick: async () => {
-      await limparFotosAntigasMaisDe90Dias();
-      showToast("Fotos com mais de 90 dias removidas (horários preservados)!", "success");
-      await loadAllData();
-      renderMain();
-    }
-  });
-
-  const btnResetAll = el("button", {
-    type: "button",
-    class: "btn btn-danger",
-    text: "⚠️ Limpar Todos os Dados do Sistema",
-    onClick: async () => {
-      const ok1 = await confirmAction({
-        title: "ATENÇÃO: Apagar Todos os Dados",
-        message: "Isso vai apagar compras, pedidos, fornecedores, produtos, salários, vales, folgas, faltas, mensagens, dívidas e fechamentos. Usuários permanecem. Deseja continuar?",
-        confirmLabel: "Continuar",
-        cancelLabel: "Cancelar",
-        danger: true
-      });
-      if (!ok1) return;
-
-      const ok2 = await confirmAction({
-        title: "Confirmação Final",
-        message: "Tem certeza absoluta? Essa ação não pode ser desfeita.",
-        confirmLabel: "Sim, apagar tudo",
-        cancelLabel: "Cancelar",
-        danger: true
-      });
-      if (!ok2) return;
-
-      const tablesToClear = [
-        "itens_compra",
-        "compras",
-        "necessidades_compra",
-        "pagamentos",
-        "conferencias",
-        "movimentacoes_estoque",
-        "itens_pedido_fornecedor",
-        "pedidos_fornecedor",
-        "pagamentos_fornecedores",
-        "produtos",
-        "fornecedores",
-        "locais_compra",
-        "pagamentos_funcionarios",
-        "faltas_funcionarios",
-        "registros_ponto",
-        "producao_massa",
-        "escalas_folga",
-        "mensagens_equipe",
-        "dividas_admin",
-        "fechamentos_caixa"
-      ];
-
-      for (const tbl of tablesToClear) {
-        await supabase.from(tbl).delete().not("id", "is", null);
-      }
-
-      state.compraCart = {};
-      state.comprasConcluidasIds = {};
-      showToast("Todos os dados operacionais foram limpos!", "success");
-      await loadAllData();
-      renderNav();
-      renderMain();
-    }
-  });
-
   container.append(
     createAdminAccordion({
       key: "adm-cfg-sistema",
-      title: "🗂️ Conferência e Limpeza de Dados",
-      subtitle: "Dias para marcar item como desatualizado, limpeza de fotos antigas e reset geral",
+      title: "📋 Conferência de Estoque",
+      subtitle: "Defina quando um produto deve ser marcado como desatualizado",
       children: [
         el("div", { style: "display:flex; gap:0.5rem; align-items:flex-end; flex-wrap:wrap; margin-bottom:0.85rem;" }, [
           el("div", { style: "flex:1; min-width:200px;" }, [formField("Dias sem conferência para ficar Desatualizado", diasInput)]),
           btnSaveDias
-        ]),
-        el("div", { style: "display:flex; gap:0.6rem; flex-wrap:wrap;" }, [btnLimparFotos90d, btnResetAll])
+        ])
       ]
     })
   );
