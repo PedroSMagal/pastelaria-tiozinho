@@ -17,9 +17,10 @@ const adminProvisionClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   }
 });
 
-// ==================== TEMA & SUBGRUPOS FIXOS ====================
+// ==================== TEMA, SUBGRUPOS FIXOS & MAQUININHAS ====================
 const THEME_KEY = "pastelaria_theme_pref";
 const ALERT_PREFS_KEY = "pastelaria_alert_prefs_v1";
+const CARD_MACHINES_KEY = "pastelaria_maquinas_cartao_v1";
 
 const FIXED_SUBGRUPOS = [
   "Pastel",
@@ -56,6 +57,29 @@ function normalizeSubgrupo(raw) {
   const clean = String(raw || "").trim();
   const found = FIXED_SUBGRUPOS.find((s) => s.toLowerCase() === clean.toLowerCase());
   return found || "Pastel";
+}
+
+function getCardMachines() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CARD_MACHINES_KEY) || "[]");
+    return Array.isArray(raw) ? raw.filter((m) => m && m.nome) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCardMachines(list) {
+  localStorage.setItem(CARD_MACHINES_KEY, JSON.stringify(list));
+}
+
+function syncFixedHeaderOffsets() {
+  const topbar = document.querySelector(".topbar");
+  const nav = document.querySelector(".main-nav");
+  if (!topbar || !nav) return;
+  const topH = Math.round(topbar.getBoundingClientRect().height || 54);
+  const navH = Math.round(nav.getBoundingClientRect().height || 48);
+  document.documentElement.style.setProperty("--topbar-height", `${topH}px`);
+  document.documentElement.style.setProperty("--sticky-offset", `${topH + navH}px`);
 }
 
 function getResolvedTheme() {
@@ -115,6 +139,7 @@ const state = {
   financeSubTab: "resumo",
   staleDays: 7,
   alertPrefs: getAlertPrefs(),
+  cardMachines: getCardMachines(),
   produtos: [],
   necessidadesCompra: [],
   categorias: [],
@@ -340,6 +365,8 @@ $("#btn-theme-toggle")?.addEventListener("click", () => {
   showToast(next === "dark" ? "Modo escuro ativado." : "Modo claro ativado.", "info");
 });
 
+window.addEventListener("resize", syncFixedHeaderOffsets);
+
 // ==================== HELPERS DE DOM, IHM E FORMATAÇÃO ====================
 let uidCounter = 0;
 function nextFieldId(prefix = "fld") {
@@ -480,11 +507,8 @@ function getWeekdayNameBR(dateStr) {
 function isPastDateStr(dateStr) {
   if (!dateStr) return false;
   const clean = String(dateStr).slice(0, 10);
-  const target = new Date(`${clean}T23:59:59`);
-  if (Number.isNaN(target.getTime())) return false;
-  const now = new Date();
-  const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
   const targetDateOnly = new Date(`${clean}T12:00:00`);
+  const now = new Date();
   const todayDateOnly = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0, 0);
   return targetDateOnly.getTime() < todayDateOnly.getTime();
 }
@@ -1113,17 +1137,17 @@ function getTabsForRole() {
   if (role === "funcionario") {
     const tabs = [
       { id: "inicio", label: "🏠 Início" },
-      { id: "ponto", label: "📸 Ponto (Entrada/Saída)" }
+      { id: "ponto", label: "📸 Ponto" },
+      { id: "mensagens", label: "💬 Mensagens", badge: unread || null },
+      { id: "conferir", label: "📋 Estoque" }
     ];
     if (state.profile?.faz_massa) {
       tabs.push({ id: "massa", label: "🫓 Massas" });
     }
     tabs.push(
-      { id: "conferir", label: "📋 Conferir Estoque" },
+      { id: "recebimentos", label: "🚚 Recebimento", badge: pendingDeliveries || null },
+      { id: "vales", label: "💸 Vale" },
       { id: "produtos", label: "📦 Consultar Produtos" },
-      { id: "vales", label: "💸 Vale / Adiantamento" },
-      { id: "recebimentos", label: "🚚 Recebimentos", badge: pendingDeliveries || null },
-      { id: "mensagens", label: "💬 Mensagens & Folgas", badge: unread || null },
       { id: "minha_conta", label: "👤 Minha Conta" }
     );
     return tabs;
@@ -1181,6 +1205,7 @@ function renderNav() {
     );
     nav.append(btn);
   }
+  requestAnimationFrame(syncFixedHeaderOffsets);
 }
 
 function renderMain() {
@@ -1189,6 +1214,7 @@ function renderMain() {
 
   const container = $("#main-content");
   container.innerHTML = "";
+  syncFixedHeaderOffsets();
 
   if (state.activeTab === "minha_conta") {
     return renderMinhaConta(container);
@@ -1198,12 +1224,12 @@ function renderMain() {
   if (role === "funcionario") {
     if (state.activeTab === "inicio") return renderFuncHub(container);
     if (state.activeTab === "ponto") return renderFuncPontoEntrada(container);
-    if (state.activeTab === "massa") return renderFuncProducaoMassa(container);
-    if (state.activeTab === "conferir") return renderFuncConferir(container);
-    if (state.activeTab === "produtos") return renderFuncProdutos(container);
-    if (state.activeTab === "vales") return renderFuncVales(container);
-    if (state.activeTab === "recebimentos") return renderRecebimentos(container);
     if (state.activeTab === "mensagens") return renderFuncMensagens(container);
+    if (state.activeTab === "conferir") return renderFuncConferir(container);
+    if (state.activeTab === "massa") return renderFuncProducaoMassa(container);
+    if (state.activeTab === "recebimentos") return renderRecebimentos(container);
+    if (state.activeTab === "vales") return renderFuncVales(container);
+    if (state.activeTab === "produtos") return renderFuncProdutos(container);
   }
 
   if (role === "comprador") {
@@ -1226,7 +1252,7 @@ function renderMain() {
   renderAdminHub(container);
 }
 
-// ==================== FICHA COMPLETA DO FUNCIONÁRIO (ADMIN + TEMPO TRABALHADO) ====================
+// ==================== FICHA COMPLETA DO FUNCIONÁRIO ====================
 function abrirModalFichaFuncionario(u) {
   const uPontos = state.registrosPonto.filter((r) => r.usuario_id === u.id);
   const jornada = calcularJornadaPorDia(uPontos);
@@ -1467,7 +1493,7 @@ function abrirModalFichaFuncionario(u) {
   });
 }
 
-// ==================== EDITAR USUÁRIO (LÁPIS DO ADMIN — INCLUI MASSA TERCEIRIZADA) ====================
+// ==================== EDITAR USUÁRIO (ADMIN) ====================
 function abrirModalEditarUsuario(u) {
   openModal(`✏️ Editar Usuário — ${getUserDisplayName(u)}`, (body) => {
     const nomeInp = el("input", { type: "text", value: u.nome_completo || "" });
@@ -1607,7 +1633,7 @@ function abrirModalEditarUsuario(u) {
   });
 }
 
-// ==================== MINHA CONTA (SOMENTE ADMIN PODE ALTERAR DADOS DO USUÁRIO) ====================
+// ==================== MINHA CONTA (USUÁRIO ALTERA APENAS SENHA; ADMIN ALTERA DEMAIS DADOS) ====================
 function renderMinhaConta(container) {
   const prof = state.profile;
   const isAdmin = prof?.perfil === "admin";
@@ -1619,8 +1645,8 @@ function renderMinhaConta(container) {
         el("p", {
           class: "page-subtitle",
           text: isAdmin
-            ? "Gerencie seus dados de acesso"
-            : "Apenas o administrador pode alterar suas informações cadastrais"
+            ? "Gerencie seus dados de acesso e senha"
+            : "Você pode alterar apenas a sua senha; outras informações só o administrador pode mudar"
         })
       ])
     ])
@@ -1645,84 +1671,83 @@ function renderMinhaConta(container) {
   ]);
   container.append(infoCard);
 
-  if (!isAdmin) {
+  if (isAdmin) {
+    const dadosCard = el("div", { class: "card" }, [
+      el("h3", { class: "card-title", text: "✏️ Alterar Nome e Login (Admin)" })
+    ]);
+    const nomeInp = el("input", { type: "text", value: prof.nome_completo || "" });
+    const loginInp = el("input", { type: "text", value: prof.username || "" });
+    const wppInp = el("input", { type: "tel", value: prof.telefone_wpp || "", placeholder: "Ex: 73999999999" });
+
+    const btnSalvarDados = el("button", {
+      type: "button",
+      class: "btn btn-primary btn-block",
+      text: "Salvar Nome e Login",
+      onClick: async () => {
+        const novoNome = nomeInp.value.trim();
+        const novoLogin = loginInp.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
+        if (!novoNome || !novoLogin) {
+          showToast("Preencha o nome e o login.", "error");
+          return;
+        }
+
+        if (novoLogin !== prof.username) {
+          const novoEmail = `${novoLogin}${INTERNAL_EMAIL_DOMAIN}`;
+          const { error: authErr } = await supabase.auth.updateUser({ email: novoEmail });
+          if (authErr) {
+            showToast(`Erro ao atualizar login no Auth: ${authErr.message}`, "error");
+            return;
+          }
+        }
+
+        const { error: upErr } = await safeDbUpdate(
+          "usuarios",
+          {
+            nome_completo: novoNome,
+            username: novoLogin,
+            telefone_wpp: normalizePhoneBR(wppInp.value) || null
+          },
+          "id",
+          prof.id
+        );
+
+        if (upErr) {
+          showToast(`Erro ao atualizar perfil: ${upErr.message}`, "error");
+          return;
+        }
+
+        state.profile.nome_completo = novoNome;
+        state.profile.username = novoLogin;
+        state.profile.telefone_wpp = normalizePhoneBR(wppInp.value) || null;
+        $("#user-badge").textContent = `${novoNome} • Administrador`;
+        showToast("Dados da conta atualizados!", "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    dadosCard.append(
+      el("div", { class: "grid-3" }, [
+        formField("Nome completo", nomeInp, { required: true }),
+        formField("Login de acesso", loginInp, { required: true, helpText: "Somente letras minúsculas e números" }),
+        formField("WhatsApp", wppInp)
+      ]),
+      btnSalvarDados
+    );
+    container.append(dadosCard);
+  } else {
     container.append(
-      el("div", { class: "card", style: "border-left: 4px solid var(--warning);" }, [
+      el("div", { class: "card", style: "border-left: 4px solid var(--info);" }, [
         el("p", {
           class: "page-subtitle",
-          text: "🔒 Alterações de nome, usuário, senha ou telefone são feitas exclusivamente pelo administrador."
+          text: "🔒 Alterações de nome, login, telefone ou perfil são feitas apenas pelo administrador."
         })
       ])
     );
-    return;
   }
 
-  const dadosCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "✏️ Alterar Nome e Login (Admin)" })
-  ]);
-  const nomeInp = el("input", { type: "text", value: prof.nome_completo || "" });
-  const loginInp = el("input", { type: "text", value: prof.username || "" });
-  const wppInp = el("input", { type: "tel", value: prof.telefone_wpp || "", placeholder: "Ex: 73999999999" });
-
-  const btnSalvarDados = el("button", {
-    type: "button",
-    class: "btn btn-primary btn-block",
-    text: "Salvar Nome e Login",
-    onClick: async () => {
-      const novoNome = nomeInp.value.trim();
-      const novoLogin = loginInp.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
-      if (!novoNome || !novoLogin) {
-        showToast("Preencha o nome e o login.", "error");
-        return;
-      }
-
-      if (novoLogin !== prof.username) {
-        const novoEmail = `${novoLogin}${INTERNAL_EMAIL_DOMAIN}`;
-        const { error: authErr } = await supabase.auth.updateUser({ email: novoEmail });
-        if (authErr) {
-          showToast(`Erro ao atualizar login no Auth: ${authErr.message}`, "error");
-          return;
-        }
-      }
-
-      const { error: upErr } = await safeDbUpdate(
-        "usuarios",
-        {
-          nome_completo: novoNome,
-          username: novoLogin,
-          telefone_wpp: normalizePhoneBR(wppInp.value) || null
-        },
-        "id",
-        prof.id
-      );
-
-      if (upErr) {
-        showToast(`Erro ao atualizar perfil: ${upErr.message}`, "error");
-        return;
-      }
-
-      state.profile.nome_completo = novoNome;
-      state.profile.username = novoLogin;
-      state.profile.telefone_wpp = normalizePhoneBR(wppInp.value) || null;
-      $("#user-badge").textContent = `${novoNome} • Administrador`;
-      showToast("Dados da conta atualizados!", "success");
-      await loadAllData();
-      renderMain();
-    }
-  });
-
-  dadosCard.append(
-    el("div", { class: "grid-3" }, [
-      formField("Nome completo", nomeInp, { required: true }),
-      formField("Login de acesso", loginInp, { required: true, helpText: "Somente letras minúsculas e números" }),
-      formField("WhatsApp", wppInp)
-    ]),
-    btnSalvarDados
-  );
-  container.append(dadosCard);
-
   const passCard = el("div", { class: "card" }, [
-    el("h3", { class: "card-title", text: "🔒 Alterar Senha (Admin)" })
+    el("h3", { class: "card-title", text: "🔒 Alterar Minha Senha" })
   ]);
   const novaSenhaInp = el("input", { type: "password", placeholder: "Nova senha (mín. 6 caracteres)", autocomplete: "new-password" });
   const confSenhaInp = el("input", { type: "password", placeholder: "Repita a nova senha", autocomplete: "new-password" });
@@ -2119,7 +2144,7 @@ function renderFuncHub(container) {
     container.append(
       el("div", { class: "card", style: "border-left: 5px solid var(--danger); background: var(--danger-soft);" }, [
         el("strong", { text: `⏰ Atenção: ${overdue} entrega(s) pendente(s) há mais de 1 dia!` }),
-        el("p", { class: "page-subtitle", style: "margin-top:0.25rem;", text: "Atualize o status do recebimento na aba Recebimentos." })
+        el("p", { class: "page-subtitle", style: "margin-top:0.25rem;", text: "Atualize o status do recebimento na aba Recebimento." })
       ])
     );
   }
@@ -2127,10 +2152,24 @@ function renderFuncHub(container) {
   const tiles = [
     {
       icon: "📸",
-      title: "Ponto (Entrada e Saída)",
+      title: "Ponto",
       desc: "1 foto no início do expediente e 1 foto no final",
       badge: bateuEntradaHoje && bateuSaidaHoje ? "Completo hoje" : bateuEntradaHoje ? "Falta Saída" : "Pendente",
       tab: "ponto"
+    },
+    {
+      icon: "💬",
+      title: "Mensagens",
+      desc: "Recados do admin, avisos e sua escala de folga",
+      badge: unread ? `${unread} nova(s)` : null,
+      tab: "mensagens"
+    },
+    {
+      icon: "📋",
+      title: "Estoque",
+      desc: "Conferir itens por subgrupo e atualizar quantidades",
+      badge: desatualizados ? `${desatualizados} desat.` : null,
+      tab: "conferir"
     }
   ];
 
@@ -2146,15 +2185,15 @@ function renderFuncHub(container) {
 
   tiles.push(
     {
-      icon: "📋",
-      title: "Conferir Estoque",
-      desc: "Contar itens por subgrupo e atualizar quantidades",
-      badge: desatualizados ? `${desatualizados} desat.` : null,
-      tab: "conferir"
+      icon: "🚚",
+      title: "Recebimento",
+      desc: "Confirmar chegada de pedidos de fornecedores",
+      badge: pending.length ? `${pending.length} pend.` : null,
+      tab: "recebimentos"
     },
     {
       icon: "💸",
-      title: "Vale / Adiantamento",
+      title: "Vale",
       desc: "Registrar dinheiro ou itens pegos para descontar no mês",
       badge: totalVales > 0 ? formatMoney(totalVales) : null,
       tab: "vales"
@@ -2167,23 +2206,9 @@ function renderFuncHub(container) {
       tab: "produtos"
     },
     {
-      icon: "🚚",
-      title: "Recebimentos",
-      desc: "Confirmar chegada de pedidos de fornecedores",
-      badge: pending.length ? `${pending.length} pend.` : null,
-      tab: "recebimentos"
-    },
-    {
-      icon: "💬",
-      title: "Mensagens & Folgas",
-      desc: "Recados do admin, avisos e sua escala de folga",
-      badge: unread ? `${unread} nova(s)` : null,
-      tab: "mensagens"
-    },
-    {
       icon: "👤",
       title: "Minha Conta",
-      desc: "Consultar os dados da sua conta",
+      desc: "Alterar sua senha ou consultar dados da conta",
       badge: null,
       tab: "minha_conta"
     }
@@ -2329,7 +2354,7 @@ function renderFuncProducaoMassa(container) {
   container.append(histCard);
 }
 
-// ==================== REGISTRO DE PONTO: 1 FOTO ENTRADA + 1 FOTO SAÍDA ====================
+// ==================== REGISTRO DE PONTO ====================
 function renderFuncPontoEntrada(container) {
   const uid = state.profile.id;
   const hojeStr = getLocalDateStr();
@@ -2348,7 +2373,7 @@ function renderFuncPontoEntrada(container) {
         el("h2", { class: "page-title", text: "📸 Ponto Diário (Entrada e Saída)" }),
         el("p", {
           class: "page-subtitle",
-          text: "Envie 1 foto no início do expediente e 1 foto no final. Quem não tirar foto será considerado falta."
+          text: "Envie 1 foto no início do expediente e 1 foto no final. Quem não tira foto será considerado falta."
         })
       ])
     ])
@@ -2369,7 +2394,7 @@ function renderFuncPontoEntrada(container) {
         el("div", {
           class: "stat-value",
           style: `font-size:1.1rem; color:${registroSaidaHoje ? "var(--success)" : "var(--warning)"};`,
-          text: registroSaidaHoje ? `✓ ${formatDateTime(registroEntradaHoje.criado_em)}` : "Pendente"
+          text: registroSaidaHoje ? `✓ ${formatDateTime(registroSaidaHoje.criado_em)}` : "Pendente"
         })
       ])
     ])
@@ -2925,7 +2950,6 @@ async function abrirModalRecebimento(pedido) {
             return;
           }
 
-          // Atualiza estoque dos itens do pedido
           for (const ip of itensPed) {
             const prod = state.produtos.find((p) => p.id === ip.produto_id);
             if (!prod) continue;
@@ -2956,7 +2980,6 @@ async function abrirModalRecebimento(pedido) {
             });
           }
 
-          // Ajusta saldo devedor do fornecedor com a diferença entre valor já lançado no pedido e o valor final cobrado menos pago agora
           if (forn) {
             const valorJaLancado = Number(pedido.valor_total || 0);
             const diferencaCobrada = valorCobrado - valorJaLancado;
@@ -3125,7 +3148,7 @@ function renderCompradorHub(container) {
       [
         el("span", { class: "hub-tile-icon", text: "👤" }),
         el("span", { class: "hub-tile-title", text: "Minha Conta" }),
-        el("span", { class: "hub-tile-desc", text: "Consultar dados da sua conta" })
+        el("span", { class: "hub-tile-desc", text: "Alterar sua senha ou consultar dados" })
       ]
     )
   ]);
@@ -3167,7 +3190,7 @@ function renderCompradorLista(container, { onlyLow = false, onlyShoppingList = f
         }),
         el("p", {
           class: "page-subtitle",
-          text: "Marque os itens conforme colocar no carrinho. Itens marcados vão para baixo na ordem em que foram pegos."
+          text: "Marque os itens conforme colocar no carrinho. Itens no carrinho perdem prioridade e vão para baixo."
         })
       ]),
       showAdminSubtabs
@@ -3199,10 +3222,12 @@ function renderCompradorLista(container, { onlyLow = false, onlyShoppingList = f
 
   const baseItems = getFilteredProdutos({ onlyShoppingList: useShoppingFilter, forceAlpha: true });
 
+  // Itens que NÃO estão no carrinho têm prioridade e vêm primeiro
   const naoNoCarrinho = baseItems
     .filter((p) => !state.compraCart[p.id])
     .sort((a, b) => (a.nome || "").localeCompare(b.nome || "", "pt-BR"));
 
+  // Itens que ESTÃO no carrinho perdem prioridade e ficam no final
   const noCarrinho = baseItems
     .filter((p) => Boolean(state.compraCart[p.id]))
     .sort((a, b) => Number(state.compraCart[a.id]) - Number(state.compraCart[b.id]));
@@ -3212,7 +3237,7 @@ function renderCompradorLista(container, { onlyLow = false, onlyShoppingList = f
     const row = el("label", {
       for: chkId,
       class: `item-row ${isLowStock(p) && !inCart ? "alert-low" : ""}`,
-      style: `cursor:pointer; user-select:none; padding: 0.9rem 1rem; ${inCart ? "opacity: 0.85; border-left: 4px solid var(--success);" : ""}`
+      style: `cursor:pointer; user-select:none; padding: 0.9rem 1rem; ${inCart ? "opacity: 0.82; border-left: 4px solid var(--success);" : ""}`
     });
 
     const chk = el("input", {
@@ -3241,7 +3266,7 @@ function renderCompradorLista(container, { onlyLow = false, onlyShoppingList = f
             }),
             el("div", { style: "display:flex; gap:0.35rem; align-items:center; margin-top:0.2rem; flex-wrap:wrap;" }, [
               el("span", { class: "badge badge-info", text: `${getSubgrupoEmoji(getSubgrupo(p))} ${getSubgrupo(p)}` }),
-              inCart ? el("span", { class: "badge badge-success", text: "✓ No carrinho" }) : null
+              inCart ? el("span", { class: "badge badge-success", text: "No carrinho" }) : null
             ])
           ])
         ]),
@@ -3259,14 +3284,14 @@ function renderCompradorLista(container, { onlyLow = false, onlyShoppingList = f
     container.append(el("div", { class: "card", style: "font-size:1.05rem;", text: "Nenhum produto nesta lista." }));
   } else {
     if (naoNoCarrinho.length) {
-      container.append(el("div", { class: "cart-divider", text: `Para Pegar (${naoNoCarrinho.length})` }));
+      container.append(el("div", { class: "cart-divider", text: `Prioridade / Para Pegar (${naoNoCarrinho.length})` }));
       for (const p of naoNoCarrinho) {
         container.append(buildItemCard(p, false));
       }
     }
 
     if (noCarrinho.length) {
-      container.append(el("div", { class: "cart-divider", text: `No Carrinho (${noCarrinho.length} — ordem de colocação)` }));
+      container.append(el("div", { class: "cart-divider", text: `No Carrinho — Sem Prioridade (${noCarrinho.length})` }));
       for (const p of noCarrinho) {
         container.append(buildItemCard(p, true));
       }
@@ -3813,7 +3838,7 @@ function renderAdminHub(container) {
   );
 }
 
-// ==================== FORNECEDORES (PEDIDOS APENAS VIA WHATSAPP) ====================
+// ==================== FORNECEDORES (PEDIDOS + EXCLUSÃO EM CASCATA DE ITENS) ====================
 function formatWhatsAppOrderMessage(fornecedor, itens, observacaoCustom = "") {
   const lines = [
     "Olá, nós da *Pastelaria do Tiozinho* queremos:",
@@ -3902,6 +3927,53 @@ function abrirModalPagamentoFornecedor(fornecedor) {
       btnConfirm
     );
   });
+}
+
+async function excluirFornecedorEItens(fornecedor) {
+  const itensVinculados = state.produtos.filter((p) => p.fornecedor_id === fornecedor.id);
+  const ok = await confirmAction({
+    title: "Excluir Fornecedor e Itens",
+    message: itensVinculados.length
+      ? `O fornecedor "${fornecedor.nome}" possui ${itensVinculados.length} item(ns) cadastrado(s) nele. Ao excluir o fornecedor, esses itens também serão apagados. Deseja continuar?`
+      : `Deseja realmente excluir o fornecedor "${fornecedor.nome}"?`,
+    confirmLabel: "Excluir Tudo",
+    cancelLabel: "Cancelar",
+    danger: true
+  });
+  if (!ok) return;
+
+  // Apaga itens cadastrados no fornecedor
+  for (const prod of itensVinculados) {
+    const { error: delProdErr } = await supabase.from("produtos").delete().eq("id", prod.id);
+    if (delProdErr && delProdErr.code === "23503") {
+      await safeDbUpdate("produtos", { ativo: false, fornecedor_id: null }, "id", prod.id);
+    }
+    delete state.compraCart[prod.id];
+    delete state.comprasConcluidasIds[prod.id];
+  }
+
+  const { error } = await supabase.from("fornecedores").delete().eq("id", fornecedor.id);
+  if (error) {
+    if (error.code === "23503") {
+      const { error: softErr } = await safeDbUpdate("fornecedores", { ativo: false }, "id", fornecedor.id);
+      if (softErr) {
+        showToast(`Erro ao remover fornecedor: ${softErr.message}`, "error");
+        return;
+      }
+      showToast(`Fornecedor "${fornecedor.nome}" e seus itens foram removidos.`, "success");
+      await loadAllData();
+      renderNav();
+      renderMain();
+      return;
+    }
+    showToast(`Erro ao excluir: ${error.message}`, "error");
+    return;
+  }
+
+  showToast(`Fornecedor "${fornecedor.nome}" e seus ${itensVinculados.length} item(ns) foram apagados!`, "success");
+  await loadAllData();
+  renderNav();
+  renderMain();
 }
 
 function buildRecorrenciaFields(prefix, initial = {}, { allowDiaria = false } = {}) {
@@ -4096,34 +4168,7 @@ function renderAdminFornecedores(container) {
       type: "button",
       class: "btn btn-danger btn-sm",
       text: "Excluir",
-      onClick: async () => {
-        const ok = await confirmAction({
-          title: "Excluir Fornecedor",
-          message: `Deseja realmente excluir o fornecedor ${f.nome}?`,
-          confirmLabel: "Excluir",
-          danger: true
-        });
-        if (!ok) return;
-        const { error } = await supabase.from("fornecedores").delete().eq("id", f.id);
-        if (error) {
-          if (error.code === "23503") {
-            const { error: softErr } = await safeDbUpdate("fornecedores", { ativo: false }, "id", f.id);
-            if (softErr) {
-              showToast(`Erro ao remover fornecedor: ${softErr.message}`, "error");
-              return;
-            }
-            showToast(`Fornecedor "${f.nome}" removido (histórico mantido).`, "success");
-            await loadAllData();
-            renderMain();
-            return;
-          }
-          showToast(`Erro ao excluir: ${error.message}`, "error");
-          return;
-        }
-        showToast("Fornecedor excluído.", "success");
-        await loadAllData();
-        renderMain();
-      }
+      onClick: () => excluirFornecedorEItens(f)
     });
 
     const rawFone = getFornecedorPhone(f);
@@ -4191,6 +4236,7 @@ function renderAdminFornecedores(container) {
             "pedidos_fornecedor",
             {
               fornecedor_id: f.id,
+              criado_por: state.profile.id,
               status: "SOLICITADO",
               valor_total: valorEstimadoFixo,
               observacao: obsTxt,
@@ -4216,7 +4262,6 @@ function renderAdminFornecedores(container) {
             }
           }
 
-          // Atualiza imediatamente o valor devido ao fornecedor com o total conhecido do pedido
           if (valorEstimadoFixo > 0) {
             const novoSaldo = Number(f.saldo_devedor || 0) + valorEstimadoFixo;
             await safeDbUpdate(
@@ -4292,7 +4337,7 @@ function renderAdminFornecedores(container) {
     })
   );
 
-  // Histórico de Pedidos aos Fornecedores (com edição de valor para peso variável)
+  // Histórico de Pedidos aos Fornecedores
   const fornMapAll = Object.fromEntries(state.fornecedores.map((f) => [f.id, f]));
   const pedidosOrdenados = [...state.pedidosFornecedor].sort(
     (a, b) => new Date(b.data_solicitacao || b.criado_em || 0).getTime() - new Date(a.data_solicitacao || a.criado_em || 0).getTime()
@@ -4305,10 +4350,9 @@ function renderAdminFornecedores(container) {
     for (const ped of pedidosOrdenados) {
       const fornObj = fornMapAll[ped.fornecedor_id];
       const itensDoPedido = state.itensPedidoFornecedor.filter((ip) => ip.pedido_id === ped.id);
-      const temPesoVariavel = itensDoPedido.some((ip) => {
-        const pr = state.produtos.find((p) => p.id === ip.produto_id);
-        return pr?.tipo_precificacao === "VARIAVEL" || Number(ip.valor_unitario || 0) === 0;
-      });
+      const valorAtualPed = Number(ped.valor_total || 0);
+      const valorNaoEspecificado = valorAtualPed <= 0;
+
       const resumoItensTxt = itensDoPedido.length
         ? itensDoPedido
             .map((ip) => {
@@ -4319,32 +4363,31 @@ function renderAdminFornecedores(container) {
         : "Itens não detalhados";
 
       const isRecebido = ped.status === "RECEBIDO";
-      const valorAtualPed = Number(ped.valor_total || 0);
 
       const btnEditarPedido = el("button", {
         type: "button",
-        class: "btn btn-outline btn-sm",
-        text: "✏️ Editar Valor / Pedido",
+        class: `btn ${valorNaoEspecificado ? "btn-primary" : "btn-outline"} btn-sm`,
+        text: valorNaoEspecificado ? "✏️ Informar Valor" : "✏️ Editar Pedido",
         onClick: () => abrirModalEditarPedidoFornecedor(ped, fornObj, itensDoPedido)
       });
 
       histPedidosItems.push(
-        el("div", { class: `item-row ${temPesoVariavel && valorAtualPed === 0 ? "alert-low" : ""}` }, [
+        el("div", { class: `item-row ${valorNaoEspecificado ? "alert-low" : ""}` }, [
           el("div", { class: "item-top" }, [
             el("div", {}, [
               el("strong", { text: `${fornObj?.nome || "Fornecedor"} • ${formatDateTime(ped.data_solicitacao || ped.criado_em)}` }),
               el("div", { class: "page-subtitle", text: `Itens: ${resumoItensTxt}` }),
               el("div", {
                 class: "page-subtitle",
-                text: `Valor Total: ${formatMoney(valorAtualPed)}${ped.observacao ? ` • Obs: ${ped.observacao}` : ""}`
+                text: `Valor: ${valorNaoEspecificado ? "Não especificado (R$ 0,00)" : formatMoney(valorAtualPed)}${ped.observacao ? ` • Obs: ${ped.observacao}` : ""}`
               })
             ]),
             el("div", { style: "display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;" }, [
-              temPesoVariavel && valorAtualPed === 0
-                ? el("span", { class: "badge badge-warning", text: "Peso variável — informar valor" })
+              valorNaoEspecificado
+                ? el("span", { class: "badge badge-warning", text: "Valor não especificado" })
                 : null,
               el("span", {
-                class: `badge ${isRecebido ? "badge-success" : "badge-warning"}`,
+                class: `badge ${isRecebido ? "badge-success" : "badge-info"}`,
                 text: ped.status || "SOLICITADO"
               }),
               btnEditarPedido
@@ -4355,13 +4398,15 @@ function renderAdminFornecedores(container) {
     }
   }
 
+  const semValorCount = pedidosOrdenados.filter((p) => Number(p.valor_total || 0) <= 0).length;
+
   container.append(
     createAdminAccordion({
       key: "adm-forn-historico",
       title: "📜 Histórico de Pedidos aos Fornecedores",
-      subtitle: "Consulte todos os pedidos feitos e edite o valor (especialmente pedidos por peso variável)",
-      badgeText: `${pedidosOrdenados.length} pedido(s)`,
-      badgeClass: "badge-info",
+      subtitle: "Veja pedidos feitos e edite o valor quando não foi especificado",
+      badgeText: semValorCount > 0 ? `${semValorCount} sem valor` : `${pedidosOrdenados.length} pedido(s)`,
+      badgeClass: semValorCount > 0 ? "badge-warning" : "badge-info",
       children: histPedidosItems
     })
   );
@@ -4397,7 +4442,7 @@ function abrirModalEditarPedidoFornecedor(pedido, fornObj, itensDoPedido) {
 
     if (itemInputs.length) {
       const boxItens = el("div", { class: "card", style: "margin-bottom:0.75rem;" }, [
-        el("strong", { text: "Itens do Pedido (ajuste peso/quantidade ou valor por item):" })
+        el("strong", { text: "Itens do Pedido (ajuste quantidade ou valor por item):" })
       ]);
 
       const recalcSum = () => {
@@ -4467,7 +4512,6 @@ function abrirModalEditarPedidoFornecedor(pedido, fornObj, itensDoPedido) {
           );
         }
 
-        // Atualiza saldo_devedor do fornecedor refletindo a diferença de valor (ou estorno se cancelado)
         if (fornObj) {
           const eraCancelado = pedido.status === "CANCELADO";
           const agoraCancelado = novoStatus === "CANCELADO";
@@ -4585,7 +4629,7 @@ function abrirModalPagarMassasFuncionario(u, massasPendentes) {
   });
 }
 
-// ==================== ABA ADMIN: FUNCIONÁRIOS ====================
+// ==================== ABA ADMIN: FUNCIONÁRIOS (SEQUÊNCIA SOLICITADA) ====================
 function abrirModalPagarFuncionario(u, valesEmAberto) {
   const totalVales = valesEmAberto.reduce((a, b) => a + Number(b.valor || 0), 0);
   const baseDefault = Number(u.valor_base_pagamento || 0);
@@ -4733,14 +4777,12 @@ function renderAdminFuncionariosPainel(container) {
   const valesAbertos = state.pagamentosFunc.filter(
     (p) => String(p.tipo_pagamento || "").toUpperCase() === "VALE" && p.status !== "ABATIDO"
   );
-  const totalVales = valesAbertos.reduce((acc, v) => acc + Number(v.valor || 0), 0);
   const massasPendentesAll = state.producaoMassa.filter((m) => !m.pago);
-  const totalMassasPendentes = massasPendentesAll.reduce((acc, m) => acc + Number(m.valor_total || 0), 0);
 
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "👷 Funcionários — Ponto, Faltas, Salário, Vales e Massa" }),
+        el("h2", { class: "page-title", text: "👷 Funcionários — Resumo, Mensagem, Folgas, Vale, Falta, Massa e Ponto" }),
         el("p", { class: "page-subtitle", text: "Clique em cada seção abaixo para abrir as informações ou ações" })
       ])
     ])
@@ -4819,196 +4861,7 @@ function renderAdminFuncionariosPainel(container) {
     })
   );
 
-  // 2. Produção de Massa Terceirizada (se houver masseiros)
-  const masseiros = listaEquipe.filter((u) => u.faz_massa);
-  if (masseiros.length) {
-    const mFuncSel = el("select", {}, [
-      ...masseiros.map((u) =>
-        el("option", {
-          value: u.id,
-          "data-valor": u.valor_por_massa || 0,
-          text: `${getUserDisplayName(u)} (${formatMoney(u.valor_por_massa || 0)}/massa)`
-        })
-      )
-    ]);
-    const mDataInp = el("input", { type: "date", value: getLocalDateStr() });
-    const mQtdInp = el("input", { type: "number", step: "1", min: "1", value: "2" });
-    const mObsInp = el("input", { type: "text", placeholder: "Observação (opcional)" });
-
-    const btnLancarMassaAdmin = el("button", {
-      type: "button",
-      class: "btn btn-primary btn-block",
-      text: "✓ Lançar Produção de Massa",
-      onClick: async () => {
-        const uid = mFuncSel.value;
-        const opt = mFuncSel.selectedOptions?.[0];
-        const vUnit = Number(opt?.getAttribute("data-valor") || 0);
-        const qtd = Number(mQtdInp.value || 0);
-        if (!uid || qtd <= 0) {
-          showToast("Selecione o funcionário e a quantidade de massas.", "error");
-          return;
-        }
-        const { error } = await safeDbInsert("producao_massa", {
-          usuario_id: uid,
-          data_producao: mDataInp.value || getLocalDateStr(),
-          quantidade: qtd,
-          valor_unitario: vUnit,
-          valor_total: qtd * vUnit,
-          pago: false,
-          observacao: mObsInp.value.trim() || null,
-          registrado_por: state.profile.id
-        });
-        if (error) {
-          showToast(`Erro ao lançar massa: ${error.message}`, "error");
-          return;
-        }
-        mObsInp.value = "";
-        showToast("Produção de massa lançada!", "success");
-        await loadAllData();
-        renderMain();
-      }
-    });
-
-    container.append(
-      createAdminAccordion({
-        key: "adm-func-massa",
-        title: "🫓 Produção de Massa Terceirizada",
-        subtitle: "Lançar quantidade de massas feitas (pago à parte do salário)",
-        children: [
-          el("div", { class: "grid-3" }, [
-            formField("Funcionário (Massa)", mFuncSel),
-            formField("Data", mDataInp),
-            formField("Quantidade de Massas", mQtdInp)
-          ]),
-          formField("Observação", mObsInp),
-          btnLancarMassaAdmin
-        ]
-      })
-    );
-  }
-
-  // 3. Lançar Vale
-  const valeFuncSel = el("select", {}, [
-    el("option", { value: "", text: "Selecione o funcionário..." }),
-    ...listaEquipe.map((u) => el("option", { value: u.id, text: getUserDisplayName(u) }))
-  ]);
-  const meioSel = el("select", {}, [
-    el("option", { value: "Dinheiro", text: "Dinheiro" }),
-    el("option", { value: "PIX", text: "PIX" }),
-    el("option", { value: "Itens", text: "Itens (Coxinha, Pastel, Suco...)" }),
-    el("option", { value: "Cartão", text: "Cartão" })
-  ]);
-  const valInp = createMoneyInput({ placeholder: "0,00" });
-  const dataInp = el("input", { type: "date", value: getLocalDateStr() });
-  const obsInp = el("input", { type: "text", placeholder: "Observação (ex: 2 coxinhas, 1 pastel e 1 suco)" });
-
-  const btnLancarVale = el("button", {
-    type: "button",
-    class: "btn btn-primary btn-block",
-    text: "Registrar Vale / Adiantamento",
-    onClick: async () => {
-      const valor = parseMoneyInput(valInp.value);
-      if (!valeFuncSel.value || valor <= 0) {
-        showToast("Selecione o funcionário e informe um valor válido.", "error");
-        return;
-      }
-      const { error } = await safeDbInsert("pagamentos_funcionarios", {
-        usuario_id: valeFuncSel.value,
-        tipo_pagamento: "VALE",
-        forma_pagamento: meioSel.value,
-        valor,
-        data_pagamento: dataInp.value || getLocalDateStr(),
-        observacao: obsInp.value.trim() || (meioSel.value === "Itens" ? "Pegou itens" : null),
-        status: "ABATER",
-        registrado_por: state.profile.id
-      });
-      if (error) {
-        showToast(`Erro ao registrar vale: ${error.message}`, "error");
-        return;
-      }
-      valInp.value = "";
-      obsInp.value = "";
-      showToast("Vale registrado!", "success");
-      await loadAllData();
-      renderMain();
-    }
-  });
-
-  container.append(
-    createAdminAccordion({
-      key: "adm-func-vale",
-      title: "💸 Lançar Vale",
-      subtitle: "Registrar adiantamento em dinheiro, PIX, cartão ou itens consumidos",
-      children: [
-        formField("Funcionário", valeFuncSel, { required: true }),
-        el("div", { class: "grid-3" }, [
-          formField("O que pegou?", meioSel),
-          formField("Valor do Vale (R$)", valInp),
-          formField("Data do Vale", dataInp)
-        ]),
-        formField("Observação do Vale", obsInp),
-        btnLancarVale
-      ]
-    })
-  );
-
-  // 4. Registrar Falta
-  const faltaFuncSel = el("select", {}, [
-    el("option", { value: "", text: "Selecione o funcionário..." }),
-    ...listaEquipe.map((u) => el("option", { value: u.id, text: getUserDisplayName(u) }))
-  ]);
-  const faltaDataInp = el("input", { type: "date", value: getLocalDateStr() });
-  const faltaJustSel = el("select", {}, [
-    el("option", { value: "false", text: "Falta Não Justificada" }),
-    el("option", { value: "true", text: "Falta Justificada (Atestado/Acordo)" })
-  ]);
-  const faltaMotivoInp = el("input", { type: "text", placeholder: "Motivo da falta (opcional)" });
-
-  const btnRegistrarFalta = el("button", {
-    type: "button",
-    class: "btn btn-danger btn-block",
-    text: "🚫 Registrar Falta do Funcionário",
-    onClick: async () => {
-      if (!faltaFuncSel.value) {
-        showToast("Selecione o funcionário antes de registrar a falta.", "error");
-        return;
-      }
-      const { error } = await safeDbInsert("faltas_funcionarios", {
-        usuario_id: faltaFuncSel.value,
-        data_falta: faltaDataInp.value || getLocalDateStr(),
-        justificada: faltaJustSel.value === "true",
-        motivo: faltaMotivoInp.value.trim() || null,
-        registrado_por: state.profile.id
-      });
-      if (error) {
-        showToast(`Erro ao registrar falta: ${error.message}`, "error");
-        return;
-      }
-      faltaMotivoInp.value = "";
-      showToast("Falta registrada!", "success");
-      await loadAllData();
-      renderMain();
-    }
-  });
-
-  container.append(
-    createAdminAccordion({
-      key: "adm-func-falta",
-      title: "🚫 Registrar Falta",
-      subtitle: "Lançar falta justificada ou não justificada",
-      children: [
-        formField("Funcionário", faltaFuncSel, { required: true }),
-        el("div", { class: "grid-2" }, [
-          formField("Data da Falta", faltaDataInp),
-          formField("Tipo de Falta", faltaJustSel)
-        ]),
-        formField("Motivo / Observação da Falta", faltaMotivoInp),
-        btnRegistrarFalta
-      ]
-    })
-  );
-
-  // 5. Mensagem
+  // 2. Mensagem
   const destSel = el("select", {}, [
     el("option", { value: "", text: "📢 Aviso Geral (Todos)" }),
     ...state.usuarios.map((u) => el("option", { value: u.id, text: `👤 ${getUserDisplayName(u)} (${u.perfil})` }))
@@ -5084,7 +4937,7 @@ function renderAdminFuncionariosPainel(container) {
     })
   );
 
-  // 6. Escala de Folgas
+  // 3. Folgas
   const folgaFuncSel = el("select", {}, [
     el("option", { value: "", text: "Selecione o funcionário..." }),
     ...listaEquipe.map((u) => el("option", { value: u.id, text: `${getUserDisplayName(u)} (${u.perfil})` }))
@@ -5134,8 +4987,8 @@ function renderAdminFuncionariosPainel(container) {
   container.append(
     createAdminAccordion({
       key: "adm-func-folgas",
-      title: "📅 Escala de Folgas",
-      subtitle: "Agendar folgas e visualizar próximas folgas cadastradas",
+      title: "📅 Folgas",
+      subtitle: "Agendar folgas e visualizar folgas cadastradas",
       children: [
         formField("Funcionário", folgaFuncSel, { required: true }),
         el("div", { class: "grid-2" }, [
@@ -5153,44 +5006,254 @@ function renderAdminFuncionariosPainel(container) {
     })
   );
 
-  // 7. Últimos Registros de Ponto
-  const pontoChildren = [];
-  if (!state.registrosPonto.length) {
-    pontoChildren.push(el("p", { class: "page-subtitle", text: "Nenhum registro de ponto enviado ainda." }));
-  } else {
-    for (const r of state.registrosPonto.slice(0, 20)) {
-      const nomeFunc = getUserDisplayName(userMap[r.usuario_id], "Funcionário");
-      const isSaida = r.tipo === "SAIDA";
-      const mapsLink = r.latitude && r.longitude
-        ? el("a", {
-            href: `https://www.google.com/maps?q=${r.latitude},${r.longitude}`,
-            target: "_blank",
-            rel: "noopener",
-            class: "btn btn-outline btn-sm",
-            text: "📍 Ver Mapa"
-          })
-        : null;
+  // 4. Lançar Vale
+  const valeFuncSel = el("select", {}, [
+    el("option", { value: "", text: "Selecione o funcionário..." }),
+    ...listaEquipe.map((u) => el("option", { value: u.id, text: getUserDisplayName(u) }))
+  ]);
+  const meioSel = el("select", {}, [
+    el("option", { value: "Dinheiro", text: "Dinheiro" }),
+    el("option", { value: "PIX", text: "PIX" }),
+    el("option", { value: "Itens", text: "Itens (Coxinha, Pastel, Suco...)" }),
+    el("option", { value: "Cartão", text: "Cartão" })
+  ]);
+  const valInp = createMoneyInput({ placeholder: "0,00" });
+  const dataInp = el("input", { type: "date", value: getLocalDateStr() });
+  const obsInp = el("input", { type: "text", placeholder: "Observação (ex: 2 coxinhas, 1 pastel e 1 suco)" });
 
-      pontoChildren.push(
+  const btnLancarVale = el("button", {
+    type: "button",
+    class: "btn btn-primary btn-block",
+    text: "Registrar Vale / Adiantamento",
+    onClick: async () => {
+      const valor = parseMoneyInput(valInp.value);
+      if (!valeFuncSel.value || valor <= 0) {
+        showToast("Selecione o funcionário e informe um valor válido.", "error");
+        return;
+      }
+      const { error } = await safeDbInsert("pagamentos_funcionarios", {
+        usuario_id: valeFuncSel.value,
+        tipo_pagamento: "VALE",
+        forma_pagamento: meioSel.value,
+        valor,
+        data_pagamento: dataInp.value || getLocalDateStr(),
+        observacao: obsInp.value.trim() || (meioSel.value === "Itens" ? "Pegou itens" : null),
+        status: "ABATER",
+        registrado_por: state.profile.id
+      });
+      if (error) {
+        showToast(`Erro ao registrar vale: ${error.message}`, "error");
+        return;
+      }
+      valInp.value = "";
+      obsInp.value = "";
+      showToast("Vale registrado!", "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-func-vale",
+      title: "💸 Lançar Vale",
+      subtitle: "Registrar adiantamento em dinheiro, PIX, cartão ou itens consumidos",
+      children: [
+        formField("Funcionário", valeFuncSel, { required: true }),
+        el("div", { class: "grid-3" }, [
+          formField("O que pegou?", meioSel),
+          formField("Valor do Vale (R$)", valInp),
+          formField("Data do Vale", dataInp)
+        ]),
+        formField("Observação do Vale", obsInp),
+        btnLancarVale
+      ]
+    })
+  );
+
+  // 5. Registrar Falta
+  const faltaFuncSel = el("select", {}, [
+    el("option", { value: "", text: "Selecione o funcionário..." }),
+    ...listaEquipe.map((u) => el("option", { value: u.id, text: getUserDisplayName(u) }))
+  ]);
+  const faltaDataInp = el("input", { type: "date", value: getLocalDateStr() });
+  const faltaJustSel = el("select", {}, [
+    el("option", { value: "false", text: "Falta Não Justificada" }),
+    el("option", { value: "true", text: "Falta Justificada (Atestado/Acordo)" })
+  ]);
+  const faltaMotivoInp = el("input", { type: "text", placeholder: "Motivo da falta (opcional)" });
+
+  const btnRegistrarFalta = el("button", {
+    type: "button",
+    class: "btn btn-danger btn-block",
+    text: "🚫 Registrar Falta do Funcionário",
+    onClick: async () => {
+      if (!faltaFuncSel.value) {
+        showToast("Selecione o funcionário antes de registrar a falta.", "error");
+        return;
+      }
+      const { error } = await safeDbInsert("faltas_funcionarios", {
+        usuario_id: faltaFuncSel.value,
+        data_falta: faltaDataInp.value || getLocalDateStr(),
+        justificada: faltaJustSel.value === "true",
+        motivo: faltaMotivoInp.value.trim() || null,
+        registrado_por: state.profile.id
+      });
+      if (error) {
+        showToast(`Erro ao registrar falta: ${error.message}`, "error");
+        return;
+      }
+      faltaMotivoInp.value = "";
+      showToast("Falta registrada!", "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-func-falta",
+      title: "🚫 Registrar Falta",
+      subtitle: "Lançar falta justificada ou não justificada",
+      children: [
+        formField("Funcionário", faltaFuncSel, { required: true }),
+        el("div", { class: "grid-2" }, [
+          formField("Data da Falta", faltaDataInp),
+          formField("Tipo de Falta", faltaJustSel)
+        ]),
+        formField("Motivo / Observação da Falta", faltaMotivoInp),
+        btnRegistrarFalta
+      ]
+    })
+  );
+
+  // 6. Produção de Massa
+  const masseiros = listaEquipe.filter((u) => u.faz_massa);
+  const mFuncSel = el("select", {}, [
+    ...(masseiros.length
+      ? masseiros.map((u) =>
+          el("option", {
+            value: u.id,
+            "data-valor": u.valor_por_massa || 0,
+            text: `${getUserDisplayName(u)} (${formatMoney(u.valor_por_massa || 0)}/massa)`
+          })
+        )
+      : [el("option", { value: "", text: "Nenhum funcionário marcado como masseiro" })])
+  ]);
+  const mDataInp = el("input", { type: "date", value: getLocalDateStr() });
+  const mQtdInp = el("input", { type: "number", step: "1", min: "1", value: "2" });
+  const mObsInp = el("input", { type: "text", placeholder: "Observação (opcional)" });
+
+  const btnLancarMassaAdmin = el("button", {
+    type: "button",
+    class: "btn btn-primary btn-block",
+    disabled: !masseiros.length,
+    text: "✓ Lançar Produção de Massa",
+    onClick: async () => {
+      const uid = mFuncSel.value;
+      const opt = mFuncSel.selectedOptions?.[0];
+      const vUnit = Number(opt?.getAttribute("data-valor") || 0);
+      const qtd = Number(mQtdInp.value || 0);
+      if (!uid || qtd <= 0) {
+        showToast("Selecione o funcionário e a quantidade de massas.", "error");
+        return;
+      }
+      const { error } = await safeDbInsert("producao_massa", {
+        usuario_id: uid,
+        data_producao: mDataInp.value || getLocalDateStr(),
+        quantidade: qtd,
+        valor_unitario: vUnit,
+        valor_total: qtd * vUnit,
+        pago: false,
+        observacao: mObsInp.value.trim() || null,
+        registrado_por: state.profile.id
+      });
+      if (error) {
+        showToast(`Erro ao lançar produção: ${error.message}`, "error");
+        return;
+      }
+      mObsInp.value = "";
+      showToast("Produção de massa lançada!", "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
+
+  const massaItems = [
+    el("div", { class: "grid-3" }, [
+      formField("Funcionário (Masseiro)", mFuncSel),
+      formField("Data", mDataInp),
+      formField("Qtd. de Massas", mQtdInp)
+    ]),
+    formField("Observação", mObsInp),
+    btnLancarMassaAdmin
+  ];
+
+  for (const m of state.producaoMassa.slice(0, 12)) {
+    const uObj = userMap[m.usuario_id];
+    massaItems.push(
+      el("div", { class: "item-row", style: "margin-top:0.5rem;" }, [
+        el("div", { class: "item-top" }, [
+          el("div", {}, [
+            el("strong", { text: `${getUserDisplayName(uObj, "Funcionário")} • ${m.quantidade} massa(s) = ${formatMoney(m.valor_total)}` }),
+            el("div", { class: "page-subtitle", text: `${formatDateBR(m.data_producao)}${m.observacao ? ` • ${m.observacao}` : ""}` })
+          ]),
+          el("span", {
+            class: `badge ${m.pago ? "badge-success" : "badge-warning"}`,
+            text: m.pago ? "Pago" : "A pagar"
+          })
+        ])
+      ])
+    );
+  }
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-func-massa",
+      title: "🫓 Produção de Massa",
+      subtitle: "Lançar e acompanhar produção de massa terceirizada (paga à parte)",
+      badgeText: `${massasPendentesAll.length} a pagar`,
+      badgeClass: massasPendentesAll.length ? "badge-warning" : "badge-success",
+      children: massaItems
+    })
+  );
+
+  // 7. Ponto
+  const pontoItems = [];
+  if (!state.registrosPonto.length) {
+    pontoItems.push(el("p", { class: "page-subtitle", text: "Nenhum registro de ponto com foto enviado ainda." }));
+  } else {
+    for (const r of state.registrosPonto.slice(0, 25)) {
+      const uObj = userMap[r.usuario_id];
+      const isSaida = r.tipo === "SAIDA";
+      pontoItems.push(
         el("div", { class: "item-row" }, [
           el("div", { class: "item-top" }, [
-            el("div", { style: "display:flex; gap:0.75rem; align-items:center;" }, [
+            el("div", { style: "display:flex; gap:0.65rem; align-items:center;" }, [
               r.foto_base64
                 ? el("img", {
                     src: r.foto_base64,
-                    alt: `Foto de ponto de ${nomeFunc}`,
-                    style: "width:54px; height:54px; object-fit:cover; border-radius:8px; border:1px solid var(--border);"
+                    alt: `Ponto ${getUserDisplayName(uObj, "Funcionário")}`,
+                    style: "width:46px; height:46px; object-fit:cover; border-radius:8px;"
                   })
-                : el("span", { class: "badge badge-neutral", text: "Foto expirada (+90d)" }),
+                : null,
               el("div", {}, [
-                el("strong", { text: `${nomeFunc} • ${isSaida ? "🔴 SAÍDA" : "🟢 ENTRADA"} — ${formatDateTime(r.criado_em)}` }),
+                el("strong", { text: `${getUserDisplayName(uObj, "Funcionário")} • ${isSaida ? "🔴 SAÍDA" : "🟢 ENTRADA"}` }),
                 el("div", {
                   class: "page-subtitle",
-                  text: `${r.latitude ? `GPS: ${Number(r.latitude).toFixed(5)}, ${Number(r.longitude).toFixed(5)}` : "Sem GPS"}${r.observacao ? ` • ${r.observacao}` : ""}`
+                  text: `${formatDateTime(r.criado_em)}${r.latitude ? ` • GPS: ${Number(r.latitude).toFixed(5)}, ${Number(r.longitude).toFixed(5)}` : ""}`
                 })
               ])
             ]),
-            mapsLink
+            r.latitude && r.longitude
+              ? el("a", {
+                  href: `https://www.google.com/maps?q=${r.latitude},${r.longitude}`,
+                  target: "_blank",
+                  rel: "noopener",
+                  class: "btn btn-outline btn-sm",
+                  text: "📍 Mapa"
+                })
+              : null
           ])
         ])
       );
@@ -5200,150 +5263,115 @@ function renderAdminFuncionariosPainel(container) {
   container.append(
     createAdminAccordion({
       key: "adm-func-ponto",
-      title: "📸 Últimos Registros de Ponto",
-      subtitle: "Entradas e saídas com foto e localização GPS",
-      children: pontoChildren
+      title: "📸 Ponto",
+      subtitle: "Fotos de entrada e saída, localização e mapa dos funcionários",
+      badgeText: `${state.registrosPonto.length} registro(s)`,
+      badgeClass: "badge-info",
+      children: pontoItems
     })
   );
 }
 
-// ==================== ABA ADMIN: PRODUTOS (SUBGRUPOS FIXOS + EDITAR ITEM + CATEGORIA_ID) ====================
+// ==================== ABA ADMIN: PRODUTOS ====================
 function renderAdminProdutos(container) {
   container.append(
     el("div", { class: "page-header" }, [
       el("div", {}, [
-        el("h2", { class: "page-title", text: "Produtos e Subgrupos" }),
-        el("p", { class: "page-subtitle", text: "Clique em cada seção abaixo para cadastrar ou consultar produtos" })
-      ]),
-      el("button", {
-        type: "button",
-        class: "btn btn-primary btn-sm",
-        text: "📋 Conferir Estoque",
-        onClick: () => {
-          state.activeTab = "conferir_admin";
-          renderNav();
-          renderMain();
-        }
-      })
+        el("h2", { class: "page-title", text: "📦 Produtos e Estoque" }),
+        el("p", { class: "page-subtitle", text: "Clique em uma seção para cadastrar ou gerenciar itens" })
+      ])
     ])
   );
 
-  const nomeInp = el("input", { type: "text", placeholder: "Ex: Pastel de Carne, Detergente, Copo 300ml" });
-
+  const nomeInput = el("input", { type: "text", placeholder: "Ex: Mussarela, Copo 300ml, Guaraná..." });
   const subSel = el("select", {}, [
-    ...FIXED_SUBGRUPOS.map((s) => el("option", { value: s, text: `${getSubgrupoEmoji(s)} ${s}` }))
+    ...FIXED_SUBGRUPOS.map((s) =>
+      el("option", { value: s, text: `${getSubgrupoEmoji(s)} ${s}` })
+    )
   ]);
+  const unInput = el("input", { type: "text", value: "un", placeholder: "un, kg, cx, pct..." });
+  const minInput = el("input", { type: "number", step: "any", min: "0", value: "2" });
+  const qtdInput = el("input", { type: "number", step: "any", min: "0", value: "0" });
 
-  const unInp = el("input", { type: "text", value: "un", placeholder: "un, kg, L, pct" });
-  const minInp = el("input", { type: "number", step: "any", min: "0", value: "5" });
-  const qtdInp = el("input", { type: "number", step: "any", min: "0", value: "0" });
-
-  const temFornecedorChkId = nextFieldId("tem-fornecedor");
-  const temFornecedorChk = el("input", {
-    id: temFornecedorChkId,
+  const temFornChkId = nextFieldId("new-tem-forn");
+  const temFornChk = el("input", {
+    id: temFornChkId,
     type: "checkbox",
+    checked: false,
     style: "width:20px; height:20px; accent-color: var(--primary);"
   });
 
-  const tipoPrecoSel = el("select", { disabled: true, "aria-disabled": "true" }, [
+  const fornSel = el("select", { disabled: true }, [
+    el("option", { value: "", text: "Selecione o fornecedor..." }),
+    ...state.fornecedores
+      .filter((f) => f.ativo !== false)
+      .map((f) => el("option", { value: f.id, text: f.nome }))
+  ]);
+  const tipoPrecoSel = el("select", { disabled: true }, [
     el("option", { value: "FIXO", text: "Preço Fixo por Unidade/Litro" }),
-    el("option", { value: "VARIAVEL", text: "Valor Variável (ex: Por peso na entrega)" })
+    el("option", { value: "VARIAVEL", text: "Valor Variável (ex: Por peso)" })
   ]);
   const precoPadraoInp = createMoneyInput({ value: 0, placeholder: "0,00" });
   precoPadraoInp.disabled = true;
-  precoPadraoInp.setAttribute("aria-disabled", "true");
 
-  const fornSel = el("select", { disabled: true, "aria-disabled": "true" }, [
-    el("option", { value: "", text: "Selecione o fornecedor..." }),
-    ...state.fornecedores.filter((f) => f.ativo !== false).map((f) => el("option", { value: f.id, text: f.nome }))
-  ]);
-
-  const fornFieldsRow = el("div", { class: "grid-3" }, [
+  const fornWrap = el("div", { class: "grid-3", style: "opacity:0.55;" }, [
     formField("Fornecedor", fornSel),
     formField("Tipo de Preço", tipoPrecoSel),
     formField("Preço Padrão (R$)", precoPadraoInp)
   ]);
 
-  const syncFornecedorControls = () => {
-    const active = temFornecedorChk.checked;
+  temFornChk.addEventListener("change", () => {
+    const active = temFornChk.checked;
     fornSel.disabled = !active;
     tipoPrecoSel.disabled = !active;
     precoPadraoInp.disabled = !active;
-
-    fornSel.setAttribute("aria-disabled", String(!active));
-    tipoPrecoSel.setAttribute("aria-disabled", String(!active));
-    precoPadraoInp.setAttribute("aria-disabled", String(!active));
-
-    fornFieldsRow.style.opacity = active ? "1" : "0.55";
+    fornWrap.style.opacity = active ? "1" : "0.55";
     if (!active) {
       fornSel.value = "";
       precoPadraoInp.value = "";
     }
-  };
+  });
 
-  temFornecedorChk.addEventListener("change", syncFornecedorControls);
-  syncFornecedorControls();
-
-  const temFornToggleBox = el(
-    "div",
-    {
-      class: "item-row",
-      style: "margin-bottom:0.85rem; padding:0.65rem 0.8rem;"
-    },
-    [
-      el("label", {
-        for: temFornecedorChkId,
-        style: "display:flex; align-items:center; gap:0.55rem; margin:0; cursor:pointer; font-weight:700;"
-      }, [
-        temFornecedorChk,
-        "Possui fornecedor? (ativa seleção de fornecedor, tipo de preço e preço padrão)"
-      ])
-    ]
-  );
-
-  const btnSave = el("button", {
+  const btnCreate = el("button", {
     type: "button",
     class: "btn btn-primary",
-    text: "Cadastrar Produto",
+    text: "Salvar Item",
     onClick: async () => {
-      if (!nomeInp.value.trim()) {
-        showToast("Informe o nome do produto.", "error");
-        nomeInp.focus();
+      if (!nomeInput.value.trim()) {
+        showToast("Informe o nome do item.", "error");
         return;
       }
-
       const subgrupoFinal = normalizeSubgrupo(subSel.value);
-      const categoriaId = await resolveCategoriaIdForSubgrupo(subgrupoFinal);
-      const emojiAuto = getSubgrupoEmoji(subgrupoFinal);
-      const hasForn = temFornecedorChk.checked;
+      const catId = await resolveCategoriaIdForSubgrupo(subgrupoFinal);
+      const hasForn = temFornChk.checked;
+      const nowIso = new Date().toISOString();
 
       const { error } = await safeDbInsert("produtos", {
-        nome: nomeInp.value.trim(),
-        emoji: emojiAuto,
+        nome: nomeInput.value.trim(),
+        emoji: getSubgrupoEmoji(subgrupoFinal),
         subgrupo: subgrupoFinal,
         categoria_nome: subgrupoFinal,
-        ...(categoriaId ? { categoria_id: categoriaId } : {}),
-        unidade: unInp.value.trim() || "un",
-        limite_minimo: Number(minInp.value || 0),
-        quantidade_atual: Number(qtdInp.value || 0),
+        ...(catId ? { categoria_id: catId } : {}),
+        unidade: unInput.value.trim() || "un",
+        limite_minimo: Number(minInput.value || 0),
+        quantidade_atual: Number(qtdInput.value || 0),
+        fornecedor_id: hasForn && fornSel.value ? fornSel.value : null,
         tipo_precificacao: hasForn ? tipoPrecoSel.value : "VARIAVEL",
         preco_padrao: hasForn ? parseMoneyInput(precoPadraoInp.value) : 0,
-        fornecedor_id: hasForn && fornSel.value ? fornSel.value : null,
+        ultima_conferencia_em: nowIso,
+        atualizado_em: nowIso,
         ativo: true
       });
-
       if (error) {
-        showToast(`Erro ao cadastrar produto: ${error.message}`, "error");
+        showToast(`Erro ao cadastrar item: ${error.message}`, "error");
         return;
       }
-
-      nomeInp.value = "";
-      qtdInp.value = "0";
+      nomeInput.value = "";
+      qtdInput.value = "0";
       precoPadraoInp.value = "";
-      temFornecedorChk.checked = false;
-      syncFornecedorControls();
-      showToast("Produto cadastrado!", "success");
+      showToast("Item cadastrado!", "success");
       await loadAllData();
+      renderNav();
       renderMain();
     }
   });
@@ -5351,92 +5379,183 @@ function renderAdminProdutos(container) {
   container.append(
     createAdminAccordion({
       key: "adm-prod-novo",
-      title: "+ Novo Produto",
-      subtitle: "Cadastrar item no estoque com subgrupo e fornecedor opcional",
+      title: "+ Novo Item",
+      subtitle: "Cadastrar produto, subgrupo, estoque mínimo e fornecedor opcional",
       children: [
         el("div", { class: "grid-2" }, [
-          formField("Nome do Produto", nomeInp, { required: true }),
+          formField("Nome do Item", nomeInput, { required: true }),
           formField("Subgrupo", subSel, { required: true })
         ]),
         el("div", { class: "grid-3" }, [
-          formField("Unidade", unInp, { helpText: "un, kg, L, pct..." }),
-          formField("Limite Mínimo", minInp),
-          formField("Quantidade Inicial", qtdInp)
+          formField("Unidade", unInput),
+          formField("Estoque Mínimo", minInput),
+          formField("Quantidade Inicial", qtdInput)
         ]),
-        temFornToggleBox,
-        fornFieldsRow,
-        btnSave
+        el("div", { class: "item-row", style: "margin-bottom:0.75rem; padding:0.65rem 0.8rem;" }, [
+          el("label", {
+            for: temFornChkId,
+            style: "display:flex; align-items:center; gap:0.55rem; margin:0; cursor:pointer; font-weight:700;"
+          }, [temFornChk, "Possui fornecedor / preço padrão?"])
+        ]),
+        fornWrap,
+        btnCreate
       ]
     })
   );
 
-  const prodListWrap = el("div", {});
-  buildFilterBar(prodListWrap, { showSort: true, defaultSort: "alfabetica" });
+  const fornMap = Object.fromEntries(state.fornecedores.map((f) => [f.id, f.nome]));
+  const list = getFilteredProdutos();
 
-  const isProdutoCompradoSemAtualizar = (p) => {
-    if (!isLowStock(p)) return false;
-    if (state.comprasConcluidasIds[p.id]) return true;
-    const lastNeed = state.necessidadesCompra.find((n) => n.produto_id === p.id);
-    if (lastNeed && lastNeed.status === "CONCLUIDA") return true;
-    const pedAberto = state.pedidosFornecedor.some(
-      (ped) =>
-        ped.status !== "RECEBIDO" &&
-        ped.status !== "CANCELADO" &&
-        state.itensPedidoFornecedor.some((ip) => ip.pedido_id === ped.id && ip.produto_id === p.id)
-    );
-    return pedAberto;
-  };
-
-  const list = getFilteredProdutos().sort((a, b) => {
-    const aComprado = isProdutoCompradoSemAtualizar(a);
-    const bComprado = isProdutoCompradoSemAtualizar(b);
-    const aBaixoNaoComprado = isLowStock(a) && !aComprado;
-    const bBaixoNaoComprado = isLowStock(b) && !bComprado;
-
-    const rankA = aBaixoNaoComprado ? 0 : aComprado ? 1 : 2;
-    const rankB = bBaixoNaoComprado ? 0 : bComprado ? 1 : 2;
-    if (rankA !== rankB) return rankA - rankB;
-    return 0;
-  });
+  const listaChildren = [
+    (() => {
+      const fb = el("div", {});
+      buildFilterBar(fb, { showSort: true, defaultSort: "desatualizado" });
+      return fb;
+    })()
+  ];
 
   if (!list.length) {
-    prodListWrap.append(el("p", { class: "page-subtitle", text: "Nenhum produto encontrado." }));
+    listaChildren.push(el("p", { class: "page-subtitle", text: "Nenhum produto encontrado." }));
+  }
+
+  for (const p of list) {
+    const low = isLowStock(p);
+    const stale = isStale(p);
+    const sub = getSubgrupo(p);
+    const fornNome = p.fornecedor_id ? fornMap[p.fornecedor_id] : null;
+    const precoInfo = p.fornecedor_id
+      ? (p.tipo_precificacao === "FIXO" && Number(p.preco_padrao || 0) > 0
+          ? `${formatMoney(p.preco_padrao)}/${p.unidade || "un"}`
+          : "Preço variável")
+      : "Sem fornecedor (Compra em mercado)";
+
+    listaChildren.push(
+      el("div", { class: `item-row ${low ? "alert-low" : ""}` }, [
+        el("div", { class: "item-top" }, [
+          el("div", {}, [
+            el("strong", { text: getProdutoLabelWithEmoji(p) }),
+            el("div", { class: "page-subtitle", text: `${fornNome ? `Fornecedor: ${fornNome} • ` : ""}${precoInfo}` })
+          ]),
+          el("div", { style: "display:flex; gap:0.35rem; flex-wrap:wrap; align-items:center;" }, [
+            el("span", { class: "badge badge-info", text: `${getSubgrupoEmoji(sub)} ${sub}` }),
+            el("span", { class: "badge badge-neutral", text: `Qtd: ${p.quantidade_atual ?? 0} / Mín: ${p.limite_minimo ?? 0}` }),
+            low ? el("span", { class: "badge badge-danger", text: "Baixo" }) : null,
+            stale ? el("span", { class: "badge badge-warning", text: "Desatualizado" }) : null,
+            el("button", {
+              type: "button",
+              class: "btn btn-outline btn-sm",
+              text: "✏️ Editar",
+              onClick: () => abrirModalEditarProduto(p)
+            }),
+            el("button", {
+              type: "button",
+              class: "btn btn-danger btn-sm",
+              text: "Excluir",
+              onClick: () => excluirProduto(p)
+            })
+          ])
+        ])
+      ])
+    );
+  }
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-prod-lista",
+      title: "📦 Lista Completa de Produtos",
+      subtitle: "Filtrar, editar ou excluir itens cadastrados",
+      badgeText: `${list.length} item(ns)`,
+      badgeClass: "badge-info",
+      children: listaChildren
+    })
+  );
+}
+
+// ==================== ABA ADMIN: FINANCEIRO & DÍVIDAS (COM MÚLTIPLAS MAQUININHAS DE CARTÃO) ====================
+function renderAdminFinanceiro(container) {
+  const { dividaDiasAntes } = state.alertPrefs;
+
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "💰 Financeiro, Dívidas e Fechamento de Caixa" }),
+        el("p", { class: "page-subtitle", text: "Clique em uma seção para abrir dívidas, fechamento de caixa ou movimentações" })
+      ]),
+      el("div", { style: "display:flex; gap:0.45rem; flex-wrap:wrap;" }, [
+        el("button", {
+          type: "button",
+          class: "btn btn-danger btn-sm",
+          text: "+ Adicionar Dívida",
+          onClick: () => abrirModalAdicionarDivida()
+        })
+      ])
+    ])
+  );
+
+  const dividasAbertas = state.dividasAdmin.filter((d) => d.status !== "PAGO");
+  const totalDividasAbertas = dividasAbertas.reduce(
+    (acc, d) => acc + Math.max(Number(d.valor_total || 0) - Number(d.valor_pago || 0), 0),
+    0
+  );
+  const totalFornecedores = state.fornecedores
+    .filter((f) => f.ativo !== false)
+    .reduce((acc, f) => acc + Number(f.saldo_devedor || 0), 0);
+
+  const dividaChildren = [];
+  if (!state.dividasAdmin.length) {
+    dividaChildren.push(el("p", { class: "page-subtitle", text: "Nenhuma dívida cadastrada." }));
   } else {
-    for (const p of list) {
-      const sub = getSubgrupo(p);
-      const compradoSemAtualizar = isProdutoCompradoSemAtualizar(p);
-      const baixoNaoComprado = isLowStock(p) && !compradoSemAtualizar;
+    for (const d of state.dividasAdmin) {
+      const pago = d.status === "PAGO";
+      const restante = Math.max(Number(d.valor_total || 0) - Number(d.valor_pago || 0), 0);
+      const dias = daysUntilDate(d.data_vencimento);
+      const crit = !pago && dias !== null && dias <= dividaDiasAntes;
 
-      const btnEditProd = el("button", {
-        type: "button",
-        class: "btn btn-outline btn-sm",
-        title: `Editar ${p.nome}`,
-        text: "✏️ Editar",
-        onClick: () => abrirModalEditarProduto(p)
-      });
-      const btnDelProd = el("button", {
-        type: "button",
-        class: "btn btn-danger btn-sm",
-        text: "Excluir",
-        onClick: () => excluirProduto(p)
-      });
-
-      prodListWrap.append(
-        el("div", { class: `item-row ${baixoNaoComprado ? "alert-low" : ""}` }, [
+      dividaChildren.push(
+        el("div", { class: `item-row ${crit ? "alert-low" : ""}` }, [
           el("div", { class: "item-top" }, [
             el("div", {}, [
-              el("strong", { text: getProdutoLabelWithEmoji(p) }),
-              el("div", {
-                class: "page-subtitle",
-                text: `Saldo: ${p.quantidade_atual ?? 0} ${p.unidade || "un"} • Mínimo: ${p.limite_minimo ?? 0}${Number(p.preco_padrao || 0) > 0 ? ` • Preço: ${formatMoney(p.preco_padrao)}` : ""}`
-              })
+              el("strong", { text: d.titulo }),
+              el("div", { class: "page-subtitle", text: `Vencimento: ${formatDateBR(d.data_vencimento)} • Recorrência: ${d.recorrencia || "UNICA"}` })
             ]),
-            el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
-              compradoSemAtualizar ? el("span", { class: "badge badge-warning", text: "Comprado" }) : null,
-              baixoNaoComprado ? el("span", { class: "badge badge-danger", text: "Abaixo do mínimo" }) : null,
-              el("span", { class: "badge badge-info", text: `${getSubgrupoEmoji(sub)} ${sub}` }),
-              btnEditProd,
-              btnDelProd
+            el("div", { style: "display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;" }, [
+              el("span", { class: `badge ${pago ? "badge-success" : "badge-danger"}`, text: pago ? "Pago" : `Resta: ${formatMoney(restante)}` }),
+              !pago
+                ? el("button", {
+                    type: "button",
+                    class: "btn btn-success btn-sm",
+                    text: "Marcar Pago",
+                    onClick: async () => {
+                      await safeDbUpdate(
+                        "dividas_admin",
+                        { status: "PAGO", valor_pago: Number(d.valor_total || 0) },
+                        "id",
+                        d.id
+                      );
+                      showToast("Dívida marcada como paga!", "success");
+                      await loadAllData();
+                      renderMain();
+                    }
+                  })
+                : null,
+              el("button", {
+                type: "button",
+                class: "btn btn-danger btn-sm",
+                text: "Excluir",
+                onClick: async () => {
+                  const ok = await confirmAction({
+                    title: "Excluir Dívida",
+                    message: `Deseja excluir a dívida "${d.titulo}"?`,
+                    confirmLabel: "Excluir",
+                    danger: true
+                  });
+                  if (!ok) return;
+                  await supabase.from("dividas_admin").delete().eq("id", d.id);
+                  showToast("Dívida excluída.", "success");
+                  await loadAllData();
+                  renderMain();
+                }
+              })
             ])
           ])
         ])
@@ -5446,232 +5565,292 @@ function renderAdminProdutos(container) {
 
   container.append(
     createAdminAccordion({
-      key: "adm-prod-lista",
-      title: "📦 Produtos Cadastrados",
-      subtitle: "Filtrar, editar saldos/limites ou excluir produtos",
-      badgeText: `${list.length} item(ns)`,
-      badgeClass: "badge-info",
-      children: [prodListWrap]
+      key: "adm-fin-dividas",
+      title: "📌 Dívidas Cadastradas",
+      subtitle: "Contas a pagar, parcelas, vencimentos e recorrências",
+      badgeText: `${dividasAbertas.length} em aberto (${formatMoney(totalDividasAbertas)})`,
+      badgeClass: dividasAbertas.length ? "badge-danger" : "badge-success",
+      children: dividaChildren
+    })
+  );
+
+  // Fechamento de Caixa com múltiplas maquininhas de cartão
+  const dtIniInput = el("input", { type: "date", value: getLocalDateStr() });
+  const dtFimInput = el("input", { type: "date", value: getLocalDateStr() });
+  const pixInput = createMoneyInput({ placeholder: "0,00" });
+  const dinheiroInput = createMoneyInput({ placeholder: "0,00" });
+
+  const maquinasCadastradas = state.cardMachines.length
+    ? state.cardMachines
+    : [{ id: "padrao-cartao", nome: "Cartão (Geral)" }];
+
+  const machineInputs = maquinasCadastradas.map((mq) => {
+    const inp = createMoneyInput({ placeholder: "0,00" });
+    return { mq, inp };
+  });
+
+  const obsCaixaInput = el("input", { type: "text", placeholder: "Observação do fechamento (opcional)" });
+
+  const calcularSomaCartoes = () =>
+    machineInputs.reduce((acc, item) => acc + parseMoneyInput(item.inp.value), 0);
+
+  const resumoCartaoBadge = el("div", {
+    class: "badge badge-info",
+    style: "font-size:0.9rem; margin-bottom:0.75rem;",
+    text: `Total em Cartões (todas as máquinas): ${formatMoney(0)}`
+  });
+
+  for (const item of machineInputs) {
+    item.inp.addEventListener("input", () => {
+      resumoCartaoBadge.textContent = `Total em Cartões (todas as máquinas): ${formatMoney(calcularSomaCartoes())}`;
+    });
+  }
+
+  const btnFechar = el("button", {
+    type: "button",
+    class: "btn btn-success btn-block",
+    text: "✓ Registrar Fechamento de Caixa",
+    onClick: async () => {
+      const pix = parseMoneyInput(pixInput.value);
+      const dinheiro = parseMoneyInput(dinheiroInput.value);
+      const breakdown = machineInputs
+        .map((item) => ({
+          nome: item.mq.nome,
+          valor: parseMoneyInput(item.inp.value)
+        }))
+        .filter((x) => x.valor > 0);
+
+      const cartaoTotal = breakdown.reduce((acc, x) => acc + x.valor, 0);
+
+      if (pix + cartaoTotal + dinheiro <= 0) {
+        showToast("Informe ao menos um valor (PIX, Máquina de Cartão ou Dinheiro).", "error");
+        return;
+      }
+
+      const detalhesTexto = breakdown.length
+        ? `Máquinas: ${breakdown.map((b) => `${b.nome}: ${formatMoney(b.valor)}`).join(" | ")}`
+        : "";
+      const obsFinal = [obsCaixaInput.value.trim(), detalhesTexto].filter(Boolean).join(" • ") || null;
+
+      const { error } = await safeDbInsert("fechamentos_caixa", {
+        data_inicio: dtIniInput.value || getLocalDateStr(),
+        data_fim: dtFimInput.value || getLocalDateStr(),
+        valor_pix: pix,
+        valor_cartao: cartaoTotal,
+        valor_dinheiro: dinheiro,
+        observacao: obsFinal,
+        fechado_por: state.profile.id
+      });
+      if (error) {
+        showToast(`Erro ao salvar fechamento: ${error.message}`, "error");
+        return;
+      }
+      pixInput.value = "";
+      dinheiroInput.value = "";
+      for (const item of machineInputs) item.inp.value = "";
+      resumoCartaoBadge.textContent = `Total em Cartões (todas as máquinas): ${formatMoney(0)}`;
+      obsCaixaInput.value = "";
+      showToast("Fechamento de caixa registrado!", "success");
+      await loadAllData();
+      renderMain();
+    }
+  });
+
+  const fechamentosHistorico = state.fechamentosCaixa.slice(0, 8).map((fc) => {
+    const total = Number(fc.valor_pix || 0) + Number(fc.valor_cartao || 0) + Number(fc.valor_dinheiro || 0);
+    return el("div", { class: "item-row", style: "margin-top:0.55rem;" }, [
+      el("div", { class: "item-top" }, [
+        el("div", {}, [
+          el("strong", { text: `${formatDateBR(fc.data_inicio)} a ${formatDateBR(fc.data_fim)} • Total: ${formatMoney(total)}` }),
+          el("div", {
+            class: "page-subtitle",
+            text: `PIX: ${formatMoney(fc.valor_pix)} • Cartão: ${formatMoney(fc.valor_cartao)} • Dinheiro: ${formatMoney(fc.valor_dinheiro)}${fc.observacao ? ` • ${fc.observacao}` : ""}`
+          })
+        ])
+      ])
+    ]);
+  });
+
+  const machinesGridChildren = machineInputs.map((item) =>
+    formField(`💳 ${item.mq.nome} (R$)`, item.inp)
+  );
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-fin-caixa",
+      title: "🧾 Fechamento de Caixa",
+      subtitle: "Lançar entradas de PIX, cada máquina de cartão cadastrada e dinheiro",
+      children: [
+        el("div", { class: "grid-2" }, [
+          formField("Data Inicial", dtIniInput),
+          formField("Data Final", dtFimInput)
+        ]),
+        el("div", { class: "grid-2" }, [
+          formField("Valor em PIX (R$)", pixInput),
+          formField("Valor em Dinheiro (R$)", dinheiroInput)
+        ]),
+        el("div", { class: "card", style: "background: var(--surface-soft); margin-bottom:0.75rem;" }, [
+          el("div", {
+            style: "display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.4rem; margin-bottom:0.5rem;"
+          }, [
+            el("strong", { text: "💳 Valores por Máquina de Cartão" }),
+            el("button", {
+              type: "button",
+              class: "btn btn-outline btn-sm",
+              text: "⚙️ Gerenciar Maquininhas",
+              onClick: () => {
+                state.activeTab = "cadastros";
+                state.adminOpenPanels["adm-cfg-maquinas"] = true;
+                renderNav();
+                renderMain();
+              }
+            })
+          ]),
+          el("div", { class: "grid-2" }, machinesGridChildren),
+          el("div", { style: "margin-top:0.4rem;" }, [resumoCartaoBadge])
+        ]),
+        formField("Observação", obsCaixaInput),
+        btnFechar,
+        ...fechamentosHistorico
+      ]
+    })
+  );
+
+  // Movimentações & Fornecedores
+  const fornSaldoItems = state.fornecedores
+    .filter((f) => f.ativo !== false)
+    .map((f) =>
+      el("div", { class: "item-row" }, [
+        el("div", { class: "item-top" }, [
+          el("div", {}, [
+            el("strong", { text: f.nome }),
+            el("div", { class: "page-subtitle", text: `${formatRecorrenciaLabel(f)}${f.proxima_data_pagamento ? ` • Próx: ${formatDateBR(f.proxima_data_pagamento)}` : ""}` })
+          ]),
+          el("span", { class: `badge ${Number(f.saldo_devedor || 0) > 0 ? "badge-danger" : "badge-success"}`, text: `Deve: ${formatMoney(f.saldo_devedor || 0)}` })
+        ])
+      ])
+    );
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-fin-movimentos",
+      title: "📊 Saldos a Pagar por Fornecedor",
+      subtitle: "Acompanhe o saldo devedor atual de cada fornecedor",
+      badgeText: `Total: ${formatMoney(totalFornecedores)}`,
+      badgeClass: totalFornecedores > 0 ? "badge-danger" : "badge-success",
+      children: fornSaldoItems.length
+        ? fornSaldoItems
+        : [el("p", { class: "page-subtitle", text: "Nenhum fornecedor ativo cadastrado." })]
     })
   );
 }
 
-// ==================== ABA ADMIN: FINANCEIRO, GRÁFICOS, PERÍODO & DÍVIDAS ====================
-function isDateInFilterRange(dateIso) {
-  const ini = state.filters.finDataIni;
-  const fim = state.filters.finDataFim;
-  if (!ini && !fim) return true;
-  if (!dateIso) return false;
-  const dStr = String(dateIso).slice(0, 10);
-  if (ini && dStr < ini) return false;
-  if (fim && dStr > fim) return false;
-  return true;
-}
+// ==================== ABA ADMIN: CONFIGURAÇÕES (INCLUI MAQUININHAS DE CARTÃO & USUÁRIOS) ====================
+function renderAdminConfig(container) {
+  const { fornecedorDiasAntes, dividaDiasAntes } = state.alertPrefs;
 
-function getAllMoneyMovements() {
-  const fornMap = Object.fromEntries(state.fornecedores.map((f) => [f.id, f]));
-  const userMap = Object.fromEntries(state.usuarios.map((u) => [u.id, u]));
-  const items = [];
+  container.append(
+    el("div", { class: "page-header" }, [
+      el("div", {}, [
+        el("h2", { class: "page-title", text: "⚙️ Configurações do Sistema" }),
+        el("p", { class: "page-subtitle", text: "Clique em uma seção para ajustar alertas, maquininhas de cartão ou usuários" })
+      ])
+    ])
+  );
 
-  for (const fc of state.fechamentosCaixa) {
-    const refDate = fc.data_fim || fc.data_inicio || fc.criado_em;
-    if (!isDateInFilterRange(refDate)) continue;
-
-    const periodoLabel = fc.data_inicio === fc.data_fim
-      ? formatDateBR(fc.data_inicio)
-      : `${formatDateBR(fc.data_inicio)} até ${formatDateBR(fc.data_fim)}`;
-
-    if (Number(fc.valor_dinheiro || 0) > 0) {
-      items.push({
-        tipo: "ENTRADA",
-        categoriaSaida: null,
-        origem: "Entrada Caixa (Dinheiro)",
-        descricao: `${periodoLabel}${fc.observacao ? ` • ${fc.observacao}` : ""}`,
-        valor: Number(fc.valor_dinheiro),
-        metodo: "dinheiro",
-        data: refDate
-      });
-    }
-    if (Number(fc.valor_cartao || 0) > 0) {
-      items.push({
-        tipo: "ENTRADA",
-        categoriaSaida: null,
-        origem: "Entrada Cartão",
-        descricao: `${periodoLabel}${fc.observacao ? ` • ${fc.observacao}` : ""}`,
-        valor: Number(fc.valor_cartao),
-        metodo: "cartao",
-        data: refDate
-      });
-    }
-    if (Number(fc.valor_pix || 0) > 0) {
-      items.push({
-        tipo: "ENTRADA",
-        categoriaSaida: null,
-        origem: "Entrada Caixa (PIX)",
-        descricao: `${periodoLabel}${fc.observacao ? ` • ${fc.observacao}` : ""}`,
-        valor: Number(fc.valor_pix),
-        metodo: "pix",
-        data: refDate
-      });
-    }
-  }
-
-  for (const c of state.compras) {
-    if (!isDateInFilterRange(c.criado_em)) continue;
-    const metodoStr = getCompraFormaPagamento(c);
-    const parc = Number(c.parcelas || 1);
-    items.push({
-      tipo: "SAIDA",
-      categoriaSaida: "MERCADO",
-      origem: `Compra em Mercado (${parc}x)`,
-      descricao: `${c.local_compra_nome || "Mercado"} • Por ${getUserDisplayName(userMap[c.comprador_id], "Equipe")}`,
-      valor: Number(c.valor_total || 0),
-      metodo: classifyMethod(metodoStr),
-      data: c.criado_em
-    });
-  }
-
-  for (const pf of state.pagamentosForn) {
-    const refDate = pf.data_pagamento || pf.criado_em;
-    if (!isDateInFilterRange(refDate)) continue;
-    items.push({
-      tipo: "SAIDA",
-      categoriaSaida: "FORNECEDORES",
-      origem: "Pagamento a Fornecedor",
-      descricao: `${fornMap[pf.fornecedor_id]?.nome || "Fornecedor"}${pf.observacao ? ` • ${pf.observacao}` : ""}`,
-      valor: Number(pf.valor || 0),
-      metodo: classifyMethod(pf.forma_pagamento),
-      data: refDate
-    });
-  }
-
-  for (const pe of state.pagamentosFunc) {
-    const refDate = pe.data_pagamento || pe.criado_em;
-    if (!isDateInFilterRange(refDate)) continue;
-    const metodo = classifyMethod(pe.forma_pagamento);
-    if (metodo === "itens") continue;
-    items.push({
-      tipo: "SAIDA",
-      categoriaSaida: "FUNCIONARIOS",
-      origem: `Equipe (${pe.tipo_pagamento || "Pagamento"})`,
-      descricao: `${getUserDisplayName(userMap[pe.usuario_id], "Funcionário")}${pe.observacao ? ` • ${pe.observacao}` : ""}`,
-      valor: Number(pe.valor || 0),
-      metodo,
-      data: refDate
-    });
-  }
-
-  items.sort((a, b) => new Date(b.data || 0).getTime() - new Date(a.data || 0).getTime());
-  return items;
-}
-
-async function registrarEntradaCartaoDireta({ valor, dataRef, observacao }) {
-  const d = dataRef || getLocalDateStr();
-  const { error } = await safeDbInsert("fechamentos_caixa", {
-    data_inicio: d,
-    data_fim: d,
-    valor_dinheiro: 0,
-    valor_cartao: valor,
-    valor_pix: 0,
-    observacao: observacao?.trim() || "Entrada direta por cartão",
-    registrado_por: state.profile.id
+  // Alertas
+  const diasFornInp = el("input", {
+    type: "number",
+    min: "0",
+    max: "60",
+    value: String(fornecedorDiasAntes)
   });
-  if (error) {
-    showToast(`Erro ao registrar entrada por cartão: ${error.message}`, "error");
-    return false;
-  }
-  showToast("Entrada por cartão registrada!", "success");
-  await loadAllData();
-  return true;
-}
-
-function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldoCartao) {
-  const valCartaoInp = createMoneyInput({ placeholder: "1.000,00" });
-  const dtCartaoInp = el("input", { type: "date", value: getLocalDateStr() });
-  const obsCartaoInp = el("input", { type: "text", placeholder: "Observação (ex: Vendas na maquininha)" });
-
-  const btnAddCartao = el("button", {
+  const diasDivInp = el("input", {
+    type: "number",
+    min: "0",
+    max: "60",
+    value: String(dividaDiasAntes)
+  });
+  const btnSalvarAlertas = el("button", {
     type: "button",
-    class: "btn btn-success btn-block",
-    text: "✓ Lançar Entrada no Cartão",
-    onClick: async () => {
-      const valor = parseMoneyInput(valCartaoInp.value);
-      if (valor <= 0) {
-        showToast("Informe um valor maior que zero.", "error");
+    class: "btn btn-primary btn-block",
+    text: "✓ Salvar Antecedência dos Alertas",
+    onClick: () => {
+      const fDias = Math.max(0, Number(diasFornInp.value ?? 3));
+      const dDias = Math.max(0, Number(diasDivInp.value ?? 3));
+      state.alertPrefs = { fornecedorDiasAntes: fDias, dividaDiasAntes: dDias };
+      saveAlertPrefs(state.alertPrefs);
+      showToast(`Alertas atualizados: Fornecedores (${fDias}d) e Dívidas (${dDias}d)!`, "success");
+      renderMain();
+    }
+  });
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-cfg-alertas",
+      title: "🔔 Antecedência dos Alertas do Início",
+      subtitle: "Defina com quantos dias de antecedência os alertas aparecem no painel inicial",
+      children: [
+        el("div", { class: "grid-2" }, [
+          formField("Fornecedores — avisar quantos dias antes?", diasFornInp, { helpText: "0 = apenas no dia/atrasado; 3 = 3 dias antes" }),
+          formField("Dívidas — avisar quantos dias antes?", diasDivInp, { helpText: "0 = apenas no dia/atrasado; 3 = 3 dias antes" })
+        ]),
+        btnSalvarAlertas
+      ]
+    })
+  );
+
+  // Maquininhas de Cartão
+  const nomeMaquinaInp = el("input", { type: "text", placeholder: "Ex: Stone, Ton, Mercado Pago, PagBank, InfinitePay..." });
+  const btnAddMaquina = el("button", {
+    type: "button",
+    class: "btn btn-primary",
+    text: "+ Cadastrar Maquininha",
+    onClick: () => {
+      const clean = nomeMaquinaInp.value.trim();
+      if (!clean) {
+        showToast("Digite o nome da maquininha.", "error");
         return;
       }
-      const ok = await registrarEntradaCartaoDireta({
-        valor,
-        dataRef: dtCartaoInp.value,
-        observacao: obsCartaoInp.value
-      });
-      if (ok) {
-        valCartaoInp.value = "";
-        obsCartaoInp.value = "";
-        renderMain();
+      const exists = state.cardMachines.some((m) => m.nome.toLowerCase() === clean.toLowerCase());
+      if (exists) {
+        showToast("Essa maquininha já está cadastrada.", "warning");
+        return;
       }
+      state.cardMachines = [...state.cardMachines, { id: `mq-${Date.now()}`, nome: clean }];
+      saveCardMachines(state.cardMachines);
+      nomeMaquinaInp.value = "";
+      showToast(`Maquininha "${clean}" cadastrada!`, "success");
+      renderMain();
     }
   });
 
-  const infoCards = el("div", { class: "stats-grid" }, [
-    el("div", { class: "stat-box" }, [
-      el("div", { class: "stat-label", text: "Entrada (Cartão)" }),
-      el("div", { class: "stat-value", style: "color:var(--success);", text: formatMoney(entCartao) })
-    ]),
-    el("div", { class: "stat-box" }, [
-      el("div", { class: "stat-label", text: "Saída (Cartão)" }),
-      el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(saiCartao) })
-    ]),
-    el("div", { class: "stat-box" }, [
-      el("div", { class: "stat-label", text: "Saldo (Entrada − Saída)" }),
-      el("div", {
-        class: "stat-value",
-        style: `color:${saldoCartao >= 0 ? "var(--success)" : "var(--danger)"};`,
-        text: formatMoney(saldoCartao)
-      })
-    ])
-  ]);
-
-  const canvasEl = el("canvas", { id: "chart-cartao-pizza", style: "max-height: 290px;" });
-
-  const renderCartaoChart = () => {
-    if (typeof window.Chart !== "function") return;
-    state.charts.cartaoChart?.destroy?.();
-    state.charts.cartaoChart = new window.Chart(canvasEl.getContext("2d"), {
-      type: "pie",
-      data: {
-        labels: ["Entrada no Cartão", "Saída no Cartão", "Saldo Disponível"],
-        datasets: [
-          {
-            data: [Math.max(entCartao, 0), Math.max(saiCartao, 0), Math.max(saldoCartao, 0)],
-            backgroundColor: ["#16a34a", "#dc2626", "#2563eb"]
-          }
-        ]
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false
-      }
-    });
-  };
-
-  const cartaoMovs = allMovs.filter((m) => m.metodo === "cartao");
-  const movItems = [];
-  if (!cartaoMovs.length) {
-    movItems.push(el("p", { class: "page-subtitle", text: "Nenhum lançamento em Cartão no período selecionado." }));
+  const listaMaquinasEl = el("div", { style: "margin-top:0.75rem;" });
+  if (!state.cardMachines.length) {
+    listaMaquinasEl.append(el("p", { class: "page-subtitle", text: "Nenhuma maquininha cadastrada ainda." }));
   } else {
-    for (const mv of cartaoMovs) {
-      const isIn = mv.tipo === "ENTRADA";
-      movItems.push(
+    for (const mq of state.cardMachines) {
+      listaMaquinasEl.append(
         el("div", { class: "item-row" }, [
           el("div", { class: "item-top" }, [
-            el("div", {}, [
-              el("strong", { text: mv.origem }),
-              el("div", { class: "page-subtitle", text: `${mv.descricao} • ${formatDateTime(mv.data)}` })
-            ]),
-            el("span", {
-              class: `badge ${isIn ? "badge-success" : "badge-danger"}`,
-              text: `${isIn ? "+" : "-"} ${formatMoney(mv.valor)}`
+            el("strong", { text: `💳 ${mq.nome}` }),
+            el("button", {
+              type: "button",
+              class: "btn btn-danger btn-sm",
+              text: "Remover",
+              onClick: async () => {
+                const ok = await confirmAction({
+                  title: "Remover Maquininha",
+                  message: `Deseja remover a maquininha "${mq.nome}"?`,
+                  confirmLabel: "Remover",
+                  danger: true
+                });
+                if (!ok) return;
+                state.cardMachines = state.cardMachines.filter((x) => x.id !== mq.id);
+                saveCardMachines(state.cardMachines);
+                showToast("Maquininha removida.", "success");
+                renderMain();
+              }
             })
           ])
         ])
@@ -5680,749 +5859,32 @@ function renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldo
   }
 
   container.append(
-    infoCards,
     createAdminAccordion({
-      key: "adm-fin-cartao-add",
-      title: "➕ Adicionar Entrada por Cartão",
-      subtitle: "Registrar vendas diretas recebidas na maquininha",
-      children: [
-        el("div", { class: "grid-2" }, [
-          formField("Valor de Entrada (R$)", valCartaoInp, { required: true }),
-          formField("Data", dtCartaoInp)
-        ]),
-        formField("Observação", obsCartaoInp),
-        btnAddCartao
-      ]
-    }),
-    createAdminAccordion({
-      key: "adm-fin-cartao-chart",
-      title: "🥧 Gráfico em Pizza — Cartão (Entrada, Saída e Saldo)",
-      subtitle: "Visualização proporcional das movimentações no cartão",
-      onToggle: (open) => {
-        if (open) renderCartaoChart();
-      },
-      children: [canvasEl]
-    }),
-    createAdminAccordion({
-      key: "adm-fin-cartao-extrato",
-      title: "💳 Extrato em Cartão",
-      subtitle: "Entradas e saídas filtradas pelo período",
-      badgeText: `${cartaoMovs.length} lançamento(s)`,
-      badgeClass: "badge-info",
-      children: movItems
-    })
-  );
-
-  if (state.adminOpenPanels["adm-fin-cartao-chart"]) {
-    renderCartaoChart();
-  }
-}
-
-function renderAdminDividasSection(container) {
-  const { dividaDiasAntes } = state.alertPrefs;
-
-  const titInp = el("input", { type: "text", placeholder: "Ex: IPVA Moto, IPTU Loja, 13º Funcionário, Fatura Cartão" });
-  const valTotInp = createMoneyInput({ placeholder: "0,00" });
-  const valPagoInp = createMoneyInput({ value: 0, placeholder: "0,00" });
-  const dtVencInp = el("input", { type: "date", value: getLocalDateStr() });
-  const recSel = el("select", {}, [
-    el("option", { value: "UNICA", text: "Única (Não se repete)" }),
-    el("option", { value: "SEMANAL", text: "Semanal" }),
-    el("option", { value: "QUINZENAL", text: "Quinzenal" }),
-    el("option", { value: "MENSAL", text: "Mensal" }),
-    el("option", { value: "ANUAL", text: "Anual" })
-  ]);
-  const statusSel = el("select", {}, [
-    el("option", { value: "NAO_PAGO", text: "Não Pago" }),
-    el("option", { value: "PARCIAL", text: "Pagamento Parcial" }),
-    el("option", { value: "PAGO", text: "Pago" })
-  ]);
-  const obsInp = el("input", { type: "text", placeholder: "Observação (opcional)" });
-
-  const btnSalvarDivida = el("button", {
-    type: "button",
-    class: "btn btn-primary btn-block",
-    text: "+ Salvar Dívida / Obrigação",
-    onClick: async () => {
-      const titulo = titInp.value.trim();
-      const valorTotal = parseMoneyInput(valTotInp.value);
-      const valorPago = parseMoneyInput(valPagoInp.value);
-      if (!titulo || valorTotal <= 0) {
-        showToast("Informe o título e o valor total da dívida.", "error");
-        return;
-      }
-
-      let st = statusSel.value;
-      if (valorPago >= valorTotal) st = "PAGO";
-      else if (valorPago > 0 && st === "NAO_PAGO") st = "PARCIAL";
-
-      const { error } = await safeDbInsert("dividas_admin", {
-        titulo,
-        valor_total: valorTotal,
-        valor_pago: valorPago,
-        data_vencimento: dtVencInp.value || getLocalDateStr(),
-        recorrencia: recSel.value,
-        status: st,
-        observacao: obsInp.value.trim() || null,
-        criado_por: state.profile.id
-      });
-
-      if (error) {
-        showToast(`Erro ao salvar dívida: ${error.message}`, "error");
-        return;
-      }
-
-      titInp.value = "";
-      valTotInp.value = "";
-      valPagoInp.value = "";
-      obsInp.value = "";
-      showToast("Dívida cadastrada!", "success");
-      await loadAllData();
-      renderMain();
-    }
-  });
-
-  container.append(
-    createAdminAccordion({
-      key: "adm-fin-divida-nova",
-      title: "📌 Cadastrar Dívida / Obrigação",
-      subtitle: `Alerta configurado para ${dividaDiasAntes} dia(s) antes do vencimento`,
-      children: [
-        el("div", { class: "grid-3" }, [
-          formField("Descrição da Dívida", titInp, { required: true }),
-          formField("Valor Total (R$)", valTotInp, { required: true }),
-          formField("Já Pago (R$)", valPagoInp)
-        ]),
-        el("div", { class: "grid-3" }, [
-          formField("Data de Pagamento", dtVencInp, { required: true }),
-          formField("Frequência", recSel),
-          formField("Status", statusSel)
-        ]),
-        formField("Observação", obsInp),
-        btnSalvarDivida
-      ]
-    })
-  );
-
-  const listItems = [];
-  if (!state.dividasAdmin.length) {
-    listItems.push(el("p", { class: "page-subtitle", text: "Nenhuma dívida cadastrada ainda." }));
-  } else {
-    for (const d of state.dividasAdmin) {
-      const tot = Number(d.valor_total || 0);
-      const pago = Number(d.valor_pago || 0);
-      const restante = Math.max(tot - pago, 0);
-      const dias = daysUntilDate(d.data_vencimento);
-      const alertaPrazo = d.status !== "PAGO" && dias !== null && dias <= dividaDiasAntes;
-      const badgeClass = d.status === "PAGO" ? "badge-success" : d.status === "PARCIAL" ? "badge-warning" : "badge-danger";
-      const statusLabel = d.status === "PAGO" ? "Pago" : d.status === "PARCIAL" ? "Pagamento Parcial" : "Não Pago";
-
-      const btnAbaterDiv = el("button", {
-        type: "button",
-        class: "btn btn-success btn-sm",
-        text: "Registrar Pagamento",
-        onClick: () => {
-          openModal(`Pagar Dívida — ${d.titulo}`, (body) => {
-            const pInp = createMoneyInput({ value: restante, placeholder: "0,00" });
-            const btnOk = el("button", {
-              type: "button",
-              class: "btn btn-success btn-block",
-              text: "Confirmar",
-              onClick: async () => {
-                const add = parseMoneyInput(pInp.value);
-                if (add <= 0) return;
-                const novoPago = pago + add;
-                const novoStatus = novoPago >= tot ? "PAGO" : "PARCIAL";
-                await safeDbUpdate(
-                  "dividas_admin",
-                  { valor_pago: novoPago, status: novoStatus },
-                  "id",
-                  d.id
-                );
-
-                if (novoStatus === "PAGO" && d.recorrencia && d.recorrencia !== "UNICA") {
-                  const base = new Date(`${String(d.data_vencimento).slice(0, 10)}T12:00:00`);
-                  if (d.recorrencia === "MENSAL") base.setMonth(base.getMonth() + 1);
-                  else if (d.recorrencia === "QUINZENAL") base.setDate(base.getDate() + 14);
-                  else if (d.recorrencia === "SEMANAL") base.setDate(base.getDate() + 7);
-                  else if (d.recorrencia === "ANUAL") base.setFullYear(base.getFullYear() + 1);
-
-                  await safeDbInsert("dividas_admin", {
-                    titulo: d.titulo,
-                    valor_total: tot,
-                    valor_pago: 0,
-                    data_vencimento: getLocalDateStr(base),
-                    recorrencia: d.recorrencia,
-                    status: "NAO_PAGO",
-                    observacao: d.observacao,
-                    criado_por: state.profile.id
-                  });
-                }
-
-                closeModal();
-                showToast("Pagamento da dívida atualizado!", "success");
-                await loadAllData();
-                renderMain();
-              }
-            });
-            body.append(formField(`Valor a pagar (Restante: ${formatMoney(restante)})`, pInp, { required: true }), btnOk);
-          });
-        }
-      });
-
-      const btnDelDiv = el("button", {
-        type: "button",
-        class: "btn btn-danger btn-sm",
-        text: "Excluir",
-        onClick: async () => {
-          await supabase.from("dividas_admin").delete().eq("id", d.id);
-          await loadAllData();
-          renderMain();
-        }
-      });
-
-      const statusDetalheTxt = d.status === "PARCIAL"
-        ? `Status: Pagamento Parcial (Pago: ${formatMoney(pago)} • Resta: ${formatMoney(restante)})`
-        : `Status: ${statusLabel}${d.status !== "PAGO" ? ` • Resta: ${formatMoney(restante)}` : ""}`;
-
-      listItems.push(
-        el("div", { class: `item-row ${d.status !== "PAGO" ? "alert-low" : ""}` }, [
-          el("div", { class: "item-top" }, [
-            el("div", {}, [
-              el("strong", { text: `${d.titulo} • Valor Total: ${formatMoney(tot)} • ${statusDetalheTxt}` }),
-              el("div", {
-                class: "page-subtitle",
-                text: `Vencimento: ${formatDateBR(d.data_vencimento)} • Frequência: ${d.recorrencia}`
-              })
-            ]),
-            el("div", { style: "display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;" }, [
-              alertaPrazo ? el("span", { class: "badge badge-warning", text: dias <= 0 ? "Vence hoje/atrasado!" : `Vence em ${dias}d` }) : null,
-              el("span", {
-                class: `badge ${badgeClass}`,
-                text: d.status === "PARCIAL" ? `Parcial • Pago: ${formatMoney(pago)}` : statusLabel
-              }),
-              d.status !== "PAGO" ? btnAbaterDiv : null,
-              btnDelDiv
-            ])
-          ])
-        ])
-      );
-    }
-  }
-
-  const emAbertoCount = state.dividasAdmin.filter((d) => d.status !== "PAGO").length;
-  container.append(
-    createAdminAccordion({
-      key: "adm-fin-dividas-lista",
-      title: "📋 Dívidas e Obrigações Cadastradas",
-      subtitle: "Gerenciar pagamentos parciais, quitações e recorrências",
-      badgeText: `${emAbertoCount} em aberto`,
-      badgeClass: emAbertoCount ? "badge-danger" : "badge-success",
-      children: listItems
-    })
-  );
-}
-
-function renderAdminFinanceiro(container) {
-  const allMovs = getAllMoneyMovements();
-
-  const sumBy = (metodo, tipo) =>
-    allMovs.filter((m) => m.metodo === metodo && m.tipo === tipo).reduce((acc, m) => acc + m.valor, 0);
-
-  const entCartao = sumBy("cartao", "ENTRADA");
-  const saiCartao = sumBy("cartao", "SAIDA");
-  const saldoCartao = entCartao - saiCartao;
-
-  const entPix = sumBy("pix", "ENTRADA");
-  const saiPix = sumBy("pix", "SAIDA");
-  const saldoPix = entPix - saiPix;
-
-  const entDinheiro = sumBy("dinheiro", "ENTRADA");
-  const saiDinheiro = sumBy("dinheiro", "SAIDA");
-  const saldoDinheiro = entDinheiro - saiDinheiro;
-
-  const totalEntradas = entCartao + entPix + entDinheiro;
-  const totalSaidas = saiCartao + saiPix + saiDinheiro;
-
-  const saidaFuncionarios = allMovs
-    .filter((m) => m.tipo === "SAIDA" && m.categoriaSaida === "FUNCIONARIOS")
-    .reduce((acc, m) => acc + m.valor, 0);
-  const saidaFornecedores = allMovs
-    .filter((m) => m.tipo === "SAIDA" && m.categoriaSaida === "FORNECEDORES")
-    .reduce((acc, m) => acc + m.valor, 0);
-  const saidaMercado = allMovs
-    .filter((m) => m.tipo === "SAIDA" && m.categoriaSaida === "MERCADO")
-    .reduce((acc, m) => acc + m.valor, 0);
-
-  const totalDividaForn = state.fornecedores
-    .filter((f) => f.ativo !== false)
-    .reduce((acc, f) => acc + Number(f.saldo_devedor || 0), 0);
-
-  const totalDividasGeraisAbertas = state.dividasAdmin
-    .filter((d) => d.status !== "PAGO")
-    .reduce((acc, d) => acc + Math.max(Number(d.valor_total || 0) - Number(d.valor_pago || 0), 0), 0);
-
-  container.append(
-    el("div", { class: "page-header" }, [
-      el("div", {}, [
-        el("h2", { class: "page-title", text: "💰 Financeiro, Caixa, Gráficos & Dívidas" }),
-        el("p", { class: "page-subtitle", text: "Clique nas seções abaixo para abrir filtros, gráficos, lançamentos e extratos" })
-      ])
-    ])
-  );
-
-  const fIniInp = el("input", {
-    type: "date",
-    value: state.filters.finDataIni,
-    onChange: (e) => {
-      state.filters.finDataIni = e.target.value;
-      renderMain();
-    }
-  });
-  const fFimInp = el("input", {
-    type: "date",
-    value: state.filters.finDataFim,
-    onChange: (e) => {
-      state.filters.finDataFim = e.target.value;
-      renderMain();
-    }
-  });
-  const btnHoje = el("button", {
-    type: "button",
-    class: "btn btn-outline btn-sm",
-    text: "Hoje",
-    onClick: () => {
-      const h = getLocalDateStr();
-      state.filters.finDataIni = h;
-      state.filters.finDataFim = h;
-      renderMain();
-    }
-  });
-  const btnMesAtual = el("button", {
-    type: "button",
-    class: "btn btn-outline btn-sm",
-    text: "Este Mês",
-    onClick: () => {
-      const now = new Date();
-      const ini = getLocalDateStr(new Date(now.getFullYear(), now.getMonth(), 1));
-      const fim = getLocalDateStr(new Date(now.getFullYear(), now.getMonth() + 1, 0));
-      state.filters.finDataIni = ini;
-      state.filters.finDataFim = fim;
-      renderMain();
-    }
-  });
-  const btnLimparPeriodo = el("button", {
-    type: "button",
-    class: "btn btn-outline btn-sm",
-    text: "Todo o Período",
-    onClick: () => {
-      state.filters.finDataIni = "";
-      state.filters.finDataFim = "";
-      renderMain();
-    }
-  });
-
-  const periodoBadge = state.filters.finDataIni || state.filters.finDataFim
-    ? `${state.filters.finDataIni ? formatDateBR(state.filters.finDataIni) : "..."} até ${state.filters.finDataFim ? formatDateBR(state.filters.finDataFim) : "..."}`
-    : "Todo o Período";
-
-  container.append(
-    createAdminAccordion({
-      key: "adm-fin-periodo",
-      title: "📅 Filtrar por Data ou Período Específico",
-      subtitle: "Selecione datas personalizadas ou atalhos rápidos",
-      badgeText: periodoBadge,
+      key: "adm-cfg-maquinas",
+      title: "💳 Maquininhas de Cartão",
+      subtitle: "Cadastre as máquinas de cartão para lançar o valor de cada uma no fechamento de caixa",
+      badgeText: `${state.cardMachines.length} cadastrada(s)`,
       badgeClass: "badge-info",
       children: [
-        el("div", { class: "grid-2" }, [
-          formField("Data Inicial", fIniInp),
-          formField("Data Final", fFimInp)
+        el("div", { class: "grid-2", style: "align-items:end;" }, [
+          formField("Nome da Maquininha", nomeMaquinaInp),
+          el("div", { class: "form-group" }, [btnAddMaquina])
         ]),
-        el("div", { style: "display:flex; gap:0.45rem; flex-wrap:wrap;" }, [btnHoje, btnMesAtual, btnLimparPeriodo])
+        listaMaquinasEl
       ]
     })
   );
 
-  const moneyTabs = [
-    { id: "resumo", label: "📊 Resumo & Gráficos" },
-    { id: "caixa", label: "🧾 Fechamento de Caixa" },
-    { id: "dinheiro", label: `💵 Dinheiro (${formatMoney(saldoDinheiro)})` },
-    { id: "cartao", label: `💳 Cartão (${formatMoney(saldoCartao)})` },
-    { id: "pix", label: `⚡ PIX (${formatMoney(saldoPix)})` },
-    { id: "dividas", label: `📌 Dívidas (${formatMoney(totalDividasGeraisAbertas)})` }
-  ];
-
-  const subNav = el("div", { style: "display:flex; gap:0.45rem; flex-wrap:wrap; margin-bottom:1rem;" });
-  for (const mt of moneyTabs) {
-    subNav.append(
-      el("button", {
-        type: "button",
-        class: `btn btn-sm ${state.financeSubTab === mt.id ? "btn-primary" : "btn-outline"}`,
-        text: mt.label,
-        onClick: () => {
-          state.financeSubTab = mt.id;
-          renderMain();
-        }
-      })
-    );
-  }
-  container.append(subNav);
-
-  if (state.financeSubTab === "caixa") {
-    const hoje = getLocalDateStr();
-    const dtIni = el("input", { type: "date", value: hoje });
-    const dtFim = el("input", { type: "date", value: hoje });
-    const inDinheiro = createMoneyInput({ placeholder: "0,00" });
-    const inCartao = createMoneyInput({ placeholder: "0,00" });
-    const inPix = createMoneyInput({ placeholder: "0,00" });
-    const inObs = el("input", { type: "text", placeholder: "Observação (ex: Movimento sexta-feira)" });
-
-    const btnSalvarCaixa = el("button", {
-      type: "button",
-      class: "btn btn-success btn-block",
-      text: "✓ Registrar Fechamento de Caixa",
-      onClick: async () => {
-        const vDin = parseMoneyInput(inDinheiro.value);
-        const vCar = parseMoneyInput(inCartao.value);
-        const vPix = parseMoneyInput(inPix.value);
-
-        if (vDin + vCar + vPix <= 0) {
-          showToast("Informe pelo menos um valor maior que zero (Dinheiro, Cartão ou PIX).", "error");
-          return;
-        }
-
-        const { error } = await safeDbInsert("fechamentos_caixa", {
-          data_inicio: dtIni.value || hoje,
-          data_fim: dtFim.value || dtIni.value || hoje,
-          valor_dinheiro: vDin,
-          valor_cartao: vCar,
-          valor_pix: vPix,
-          observacao: inObs.value.trim() || null,
-          registrado_por: state.profile.id
-        });
-
-        if (error) {
-          showToast(`Erro ao salvar fechamento: ${error.message}`, "error");
-          return;
-        }
-
-        inDinheiro.value = "";
-        inCartao.value = "";
-        inPix.value = "";
-        inObs.value = "";
-        showToast("Fechamento de caixa registrado!", "success");
-        await loadAllData();
-        renderMain();
-      }
-    });
-
-    const canvasCaixa = el("canvas", { id: "chart-caixa-meios", style: "max-height:260px;" });
-    const renderCaixaChart = () => {
-      if (typeof window.Chart !== "function") return;
-      state.charts.caixaMeios?.destroy?.();
-      state.charts.caixaMeios = new window.Chart(canvasCaixa.getContext("2d"), {
-        type: "bar",
-        data: {
-          labels: ["Dinheiro", "Cartão", "PIX"],
-          datasets: [
-            {
-              label: "Entradas (R$)",
-              data: [entDinheiro, entCartao, entPix],
-              backgroundColor: ["#16a34a", "#2563eb", "#f59e0b"]
-            }
-          ]
-        },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
-      });
-    };
-
-    const fcFiltrados = state.fechamentosCaixa.filter((fc) => isDateInFilterRange(fc.data_fim || fc.data_inicio));
-    const histItems = [];
-    if (!fcFiltrados.length) {
-      histItems.push(el("p", { class: "page-subtitle", text: "Nenhum fechamento no período." }));
-    } else {
-      for (const fc of fcFiltrados) {
-        const totalDia = Number(fc.valor_dinheiro || 0) + Number(fc.valor_cartao || 0) + Number(fc.valor_pix || 0);
-        const periodo = fc.data_inicio === fc.data_fim
-          ? formatDateBR(fc.data_inicio)
-          : `${formatDateBR(fc.data_inicio)} até ${formatDateBR(fc.data_fim)}`;
-
-        histItems.push(
-          el("div", { class: "item-row" }, [
-            el("div", { class: "item-top" }, [
-              el("div", {}, [
-                el("strong", { text: `Período: ${periodo}` }),
-                el("div", {
-                  class: "page-subtitle",
-                  text: `Dinheiro: ${formatMoney(fc.valor_dinheiro)} • Cartão: ${formatMoney(fc.valor_cartao)} • PIX: ${formatMoney(fc.valor_pix)}${fc.observacao ? ` • ${fc.observacao}` : ""}`
-                })
-              ]),
-              el("span", { class: "badge badge-success", text: `Total: ${formatMoney(totalDia)}` })
-            ])
-          ])
-        );
-      }
-    }
-
-    container.append(
-      createAdminAccordion({
-        key: "adm-fin-caixa-novo",
-        title: "🧾 Registrar Fechamento de Caixa (Por Dia ou Período)",
-        subtitle: "Para um único dia, deixe a Data Inicial e Data Final iguais",
-        children: [
-          el("div", { class: "grid-2" }, [
-            formField("Data Inicial", dtIni),
-            formField("Data Final", dtFim)
-          ]),
-          el("div", { class: "grid-3" }, [
-            formField("💵 Entrou em Dinheiro (R$)", inDinheiro),
-            formField("💳 Entrou em Cartão (R$)", inCartao),
-            formField("⚡ Entrou em PIX (R$)", inPix)
-          ]),
-          formField("Observação (opcional)", inObs),
-          btnSalvarCaixa
-        ]
-      }),
-      createAdminAccordion({
-        key: "adm-fin-caixa-chart",
-        title: "📊 Gráfico — Entradas por Meio de Pagamento",
-        subtitle: "Comparativo visual entre Dinheiro, Cartão e PIX",
-        onToggle: (open) => {
-          if (open) renderCaixaChart();
-        },
-        children: [canvasCaixa]
-      }),
-      createAdminAccordion({
-        key: "adm-fin-caixa-hist",
-        title: "📅 Fechamentos de Caixa Registrados",
-        subtitle: "Histórico de fechamentos no período selecionado",
-        badgeText: `${fcFiltrados.length} registro(s)`,
-        badgeClass: "badge-success",
-        children: histItems
-      })
-    );
-
-    if (state.adminOpenPanels["adm-fin-caixa-chart"]) {
-      renderCaixaChart();
-    }
-  } else if (state.financeSubTab === "resumo") {
-    container.append(
-      el("div", { class: "stats-grid" }, [
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Quanto Entrou" }), el("div", { class: "stat-value", style: "color:var(--success);", text: formatMoney(totalEntradas) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Total de Saídas" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalSaidas) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saldo em Dinheiro" }), el("div", { class: "stat-value", text: formatMoney(saldoDinheiro) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saldo em Cartão" }), el("div", { class: "stat-value", text: formatMoney(saldoCartao) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saldo em PIX" }), el("div", { class: "stat-value", text: formatMoney(saldoPix) })]),
-        el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Dívidas em Aberto" }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(totalDividasGeraisAbertas + totalDividaForn) })])
-      ])
-    );
-
-    const canvasFluxo = el("canvas", { id: "chart-resumo-fluxo", style: "max-height:260px;" });
-    const canvasSaidas = el("canvas", { id: "chart-resumo-saidas", style: "max-height:260px;" });
-
-    const renderResumoCharts = () => {
-      if (typeof window.Chart !== "function") return;
-      state.charts.resumoFluxo?.destroy?.();
-      state.charts.resumoFluxo = new window.Chart(canvasFluxo.getContext("2d"), {
-        type: "bar",
-        data: {
-          labels: ["Entradas", "Saídas", "Saldo Líquido"],
-          datasets: [
-            {
-              label: "Valor (R$)",
-              data: [totalEntradas, totalSaidas, totalEntradas - totalSaidas],
-              backgroundColor: ["#16a34a", "#dc2626", "#2563eb"]
-            }
-          ]
-        },
-        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
-      });
-
-      state.charts.resumoSaidas?.destroy?.();
-      state.charts.resumoSaidas = new window.Chart(canvasSaidas.getContext("2d"), {
-        type: "doughnut",
-        data: {
-          labels: ["Compras em Mercado", "Fornecedores", "Equipe / Salários"],
-          datasets: [
-            {
-              data: [saidaMercado, saidaFornecedores, saidaFuncionarios],
-              backgroundColor: ["#2563eb", "#f59e0b", "#dc2626"]
-            }
-          ]
-        },
-        options: { responsive: true, maintainAspectRatio: false }
-      });
-    };
-
-    container.append(
-      createAdminAccordion({
-        key: "adm-fin-resumo-fluxo",
-        title: "📊 Gráfico — Entradas vs. Saídas",
-        subtitle: "Comparativo de entradas, saídas e saldo líquido no período",
-        onToggle: (open) => {
-          if (open) renderResumoCharts();
-        },
-        children: [canvasFluxo]
-      }),
-      createAdminAccordion({
-        key: "adm-fin-resumo-saidas",
-        title: "🥧 Gráfico — Onde Foi o Dinheiro (Saídas)",
-        subtitle: "Distribuição das saídas entre mercado, fornecedores e equipe",
-        onToggle: (open) => {
-          if (open) renderResumoCharts();
-        },
-        children: [canvasSaidas]
-      })
-    );
-
-    if (state.adminOpenPanels["adm-fin-resumo-fluxo"] || state.adminOpenPanels["adm-fin-resumo-saidas"]) {
-      renderResumoCharts();
-    }
-
-    const movItems = [];
-    if (!allMovs.length) {
-      movItems.push(el("p", { class: "page-subtitle", text: "Nenhuma movimentação financeira registrada no período." }));
-    } else {
-      for (const mv of allMovs.slice(0, 30)) {
-        const isIn = mv.tipo === "ENTRADA";
-        movItems.push(
-          el("div", { class: "item-row" }, [
-            el("div", { class: "item-top" }, [
-              el("div", {}, [
-                el("strong", { text: mv.origem }),
-                el("div", { class: "page-subtitle", text: `${mv.descricao} • ${formatDateTime(mv.data)} • Via ${mv.metodo.toUpperCase()}` })
-              ]),
-              el("span", {
-                class: `badge ${isIn ? "badge-success" : "badge-danger"}`,
-                text: `${isIn ? "+" : "-"} ${formatMoney(mv.valor)}`
-              })
-            ])
-          ])
-        );
-      }
-    }
-
-    container.append(
-      createAdminAccordion({
-        key: "adm-fin-resumo-extrato",
-        title: "🧾 Últimas Movimentações (Entradas e Saídas)",
-        subtitle: "Lançamentos financeiros recentes no período selecionado",
-        badgeText: `${allMovs.length} registro(s)`,
-        badgeClass: "badge-info",
-        children: movItems
-      })
-    );
-  } else if (state.financeSubTab === "cartao") {
-    renderCartaoFinanceView(container, allMovs, entCartao, saiCartao, saldoCartao);
-  } else if (state.financeSubTab === "dinheiro" || state.financeSubTab === "pix") {
-    const isPix = state.financeSubTab === "pix";
-    const ent = isPix ? entPix : entDinheiro;
-    const sai = isPix ? saiPix : saiDinheiro;
-    const sld = isPix ? saldoPix : saldoDinheiro;
-    const filtered = allMovs.filter((m) => m.metodo === (isPix ? "pix" : "dinheiro"));
-
-    const statsCard = el("div", { class: "stats-grid" }, [
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: `Entrada (${isPix ? "PIX" : "Dinheiro"})` }), el("div", { class: "stat-value", style: "color:var(--success);", text: formatMoney(ent) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: `Saída (${isPix ? "PIX" : "Dinheiro"})` }), el("div", { class: "stat-value", style: "color:var(--danger);", text: formatMoney(sai) })]),
-      el("div", { class: "stat-box" }, [el("div", { class: "stat-label", text: "Saldo" }), el("div", { class: "stat-value", style: `color:${sld >= 0 ? "var(--success)" : "var(--danger)"};`, text: formatMoney(sld) })])
-    ]);
-
-    const movItems = [];
-    if (!filtered.length) {
-      movItems.push(el("p", { class: "page-subtitle", text: `Nenhum lançamento em ${isPix ? "PIX" : "Dinheiro"} no período.` }));
-    } else {
-      for (const mv of filtered) {
-        const isIn = mv.tipo === "ENTRADA";
-        movItems.push(
-          el("div", { class: "item-row" }, [
-            el("div", { class: "item-top" }, [
-              el("div", {}, [
-                el("strong", { text: mv.origem }),
-                el("div", { class: "page-subtitle", text: `${mv.descricao} • ${formatDateTime(mv.data)}` })
-              ]),
-              el("span", {
-                class: `badge ${isIn ? "badge-success" : "badge-danger"}`,
-                text: `${isIn ? "+" : "-"} ${formatMoney(mv.valor)}`
-              })
-            ])
-          ])
-        );
-      }
-    }
-
-    container.append(
-      statsCard,
-      createAdminAccordion({
-        key: `adm-fin-extrato-${state.financeSubTab}`,
-        title: `📋 Extrato em ${isPix ? "PIX" : "Dinheiro"}`,
-        subtitle: "Entradas e saídas filtradas pelo período",
-        badgeText: `${filtered.length} lançamento(s)`,
-        badgeClass: "badge-info",
-        children: movItems
-      })
-    );
-  } else if (state.financeSubTab === "dividas") {
-    renderAdminDividasSection(container);
-  }
-}
-
-// ==================== ABA ADMIN: CONFIGURAÇÕES & CADASTROS ====================
-function renderAdminConfig(container) {
-  container.append(
-    el("div", { class: "page-header" }, [
-      el("div", {}, [
-        el("h2", { class: "page-title", text: "⚙️ Configurações e Cadastros" }),
-        el("p", { class: "page-subtitle", text: "Clique em cada seção para configurar alertas, usuários, formas de pagamento ou conferência" })
-      ])
-    ])
-  );
-
-  // 1. Prazos de Alerta
-  const fornDiasInp = el("input", { type: "number", min: "0", max: "60", value: String(state.alertPrefs.fornecedorDiasAntes) });
-  const divDiasInp = el("input", { type: "number", min: "0", max: "60", value: String(state.alertPrefs.dividaDiasAntes) });
-
-  const btnSaveAlerts = el("button", {
-    type: "button",
-    class: "btn btn-primary btn-block",
-    text: "✓ Salvar Prazos de Alerta",
-    onClick: () => {
-      saveAlertPrefs({
-        fornecedorDiasAntes: Number(fornDiasInp.value ?? 3),
-        dividaDiasAntes: Number(divDiasInp.value ?? 3)
-      });
-      state.alertPrefs = getAlertPrefs();
-      showToast("Prazos de alerta atualizados!", "success");
-      renderMain();
-    }
-  });
-
-  container.append(
-    createAdminAccordion({
-      key: "adm-cfg-alertas",
-      title: "⏰ Prazos de Alerta (Fornecedores e Dívidas)",
-      subtitle: "Defina quantos dias antes do vencimento o sistema deve avisar no Início",
-      badgeText: `Forn: ${state.alertPrefs.fornecedorDiasAntes}d • Dív: ${state.alertPrefs.dividaDiasAntes}d`,
-      badgeClass: "badge-info",
-      children: [
-        el("div", { class: "grid-2" }, [
-          formField("Avisar Fornecedores (dias antes)", fornDiasInp),
-          formField("Avisar Dívidas (dias antes)", divDiasInp)
-        ]),
-        btnSaveAlerts
-      ]
-    })
-  );
-
-  // 2. Criar Novo Usuário
+  // Novo Usuário
   const uNome = el("input", { type: "text", placeholder: "Nome completo" });
-  const uLogin = el("input", { type: "text", placeholder: "ex: joao ou comprador1" });
-  const uSenha = el("input", { type: "password", placeholder: "Senha inicial (mín. 6 caracteres)" });
-  const uWpp = el("input", { type: "tel", placeholder: "Ex: 73999999999" });
+  const uLogin = el("input", { type: "text", placeholder: "Ex: joao.silva" });
+  const uPass = el("input", { type: "password", placeholder: "Senha inicial (mín. 6 caracteres)" });
   const uRole = el("select", {}, [
     el("option", { value: "funcionario", text: "Funcionário" }),
     el("option", { value: "comprador", text: "Comprador" }),
     el("option", { value: "admin", text: "Administrador" })
   ]);
+  const uWpp = el("input", { type: "tel", placeholder: "Ex: 73999999999" });
   const uFormaSal = el("select", {}, [
     el("option", { value: "SALARIO_MINIMO", text: "Salário Mínimo" }),
     el("option", { value: "QUINZENAL", text: "Quinzenal" }),
@@ -6430,78 +5892,90 @@ function renderAdminConfig(container) {
     el("option", { value: "MENSAL_FIXO", text: "Mensal Fixo" })
   ]);
   const uValBase = createMoneyInput({ placeholder: "0,00" });
-  const uRecFields = buildRecorrenciaFields("new-user", {}, { allowDiaria: true });
+  const uRecFields = buildRecorrenciaFields("user-new", {}, { allowDiaria: true });
 
-  const uFazMassaId = nextFieldId("new-faz-massa");
+  const uFazMassaChkId = nextFieldId("new-faz-massa");
   const uFazMassaChk = el("input", {
-    id: uFazMassaId,
+    id: uFazMassaChkId,
     type: "checkbox",
     style: "width:20px; height:20px; accent-color: var(--primary);"
   });
   const uValorMassaInp = createMoneyInput({ value: 25, placeholder: "25,00" });
-  const uValorMassaWrap = formField("Valor por massa feita (R$)", uValorMassaInp, {
-    helpText: "Pago à parte, sem necessidade de ponto para a massa"
+  const uValorMassaWrap = formField("Valor pago por massa feita (R$)", uValorMassaInp, {
+    helpText: "Pago à parte, sem necessidade de bater ponto para essa produção"
   });
   uValorMassaWrap.classList.add("hidden");
   uFazMassaChk.addEventListener("change", () => {
     uValorMassaWrap.classList.toggle("hidden", !uFazMassaChk.checked);
   });
 
+  const uMassaBox = el("div", { class: "item-row", style: "margin-bottom:0.75rem;" }, [
+    el("label", {
+      for: uFazMassaChkId,
+      style: "display:flex; align-items:center; gap:0.55rem; margin:0; cursor:pointer; font-weight:700;"
+    }, [
+      uFazMassaChk,
+      "🫓 Faz massa terceirizada? (ganha por quantidade de massa feita, à parte do salário)"
+    ]),
+    uValorMassaWrap
+  ]);
+
   const btnCreateUser = el("button", {
     type: "button",
-    class: "btn btn-success btn-block",
+    class: "btn btn-primary btn-block",
     text: "+ Criar Usuário",
     onClick: async () => {
-      const loginClean = uLogin.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
-      const nomeClean = uNome.value.trim();
-      const senhaClean = uSenha.value;
-      if (!nomeClean || !loginClean || senhaClean.length < 6) {
+      const nome = uNome.value.trim();
+      const login = uLogin.value.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "");
+      const pass = uPass.value;
+
+      if (!nome || !login || pass.length < 6) {
         showToast("Preencha nome, login e senha (mínimo 6 caracteres).", "error");
         return;
       }
 
-      const email = `${loginClean}${INTERNAL_EMAIL_DOMAIN}`;
-      const { data: signData, error: signErr } = await adminProvisionClient.auth.signUp({
+      const email = `${login}${INTERNAL_EMAIL_DOMAIN}`;
+      const { data: created, error: signErr } = await adminProvisionClient.auth.signUp({
         email,
-        password: senhaClean
+        password: pass
       });
 
-      if (signErr || !signData?.user?.id) {
-        showToast(`Erro ao criar conta de acesso: ${signErr?.message || "tente novamente"}`, "error");
+      if (signErr || !created?.user?.id) {
+        showToast(`Erro ao criar conta de acesso: ${signErr?.message || "falha no Auth"}`, "error");
         return;
       }
 
       const recData = uRecFields.getValues();
       const fazMassa = uFazMassaChk.checked;
-      const valorMassa = fazMassa ? parseMoneyInput(uValorMassaInp.value) : 0;
+      const valorPorMassa = fazMassa ? parseMoneyInput(uValorMassaInp.value) : 0;
 
       const { error: profErr } = await safeDbInsert("usuarios", {
-        id: signData.user.id,
-        username: loginClean,
-        nome_completo: nomeClean,
+        id: created.user.id,
+        username: login,
+        nome_completo: nome,
         perfil: uRole.value,
         telefone_wpp: normalizePhoneBR(uWpp.value) || null,
         forma_pagamento_salario: uFormaSal.value,
         valor_base_pagamento: parseMoneyInput(uValBase.value),
         faz_massa: fazMassa,
-        valor_por_massa: valorMassa,
+        valor_por_massa: valorPorMassa,
         ...recData,
         ativo: true
       });
 
       if (profErr) {
-        showToast(`Conta criada, mas houve erro ao salvar perfil: ${profErr.message}`, "error");
+        showToast(`Conta criada, mas erro ao salvar perfil: ${profErr.message}`, "error");
         return;
       }
 
       uNome.value = "";
       uLogin.value = "";
-      uSenha.value = "";
+      uPass.value = "";
       uWpp.value = "";
       uValBase.value = "";
       uFazMassaChk.checked = false;
       uValorMassaWrap.classList.add("hidden");
-      showToast(`Usuário "${nomeClean}" (${loginClean}) criado com sucesso!`, "success");
+      showToast(`Usuário "${nome}" (${login}) criado com sucesso!`, "success");
       await loadAllData();
       renderMain();
     }
@@ -6510,180 +5984,136 @@ function renderAdminConfig(container) {
   container.append(
     createAdminAccordion({
       key: "adm-cfg-novo-usuario",
-      title: "👤 Cadastrar Novo Usuário (Funcionário / Comprador / Admin)",
-      subtitle: "Criar acesso com login, senha, salário, massa terceirizada e recorrência",
+      title: "+ Cadastrar Novo Usuário",
+      subtitle: "Criar acesso de funcionário, comprador ou administrador",
       children: [
-        el("div", { class: "grid-2" }, [
-          formField("Nome completo", uNome, { required: true }),
-          formField("Login de acesso", uLogin, { required: true, helpText: "Ex: carlos -> entra com carlos e senha" })
+        el("div", { class: "grid-3" }, [
+          formField("Nome Completo", uNome, { required: true }),
+          formField("Login de Acesso", uLogin, { required: true, helpText: "Ex: maria -> maria@pastelaria.local" }),
+          formField("Senha Inicial", uPass, { required: true })
         ]),
         el("div", { class: "grid-3" }, [
-          formField("Senha inicial", uSenha, { required: true }),
           formField("Perfil", uRole),
-          formField("WhatsApp", uWpp)
+          formField("WhatsApp", uWpp),
+          formField("Forma de Pagamento (Salário)", uFormaSal)
         ]),
-        el("div", { class: "grid-2" }, [
-          formField("Forma de pagamento (Salário)", uFormaSal),
-          formField("Valor base salário (R$)", uValBase)
-        ]),
-        el("div", { class: "item-row", style: "margin-bottom:0.75rem;" }, [
-          el("label", {
-            for: uFazMassaId,
-            style: "display:flex; align-items:center; gap:0.55rem; margin:0; cursor:pointer; font-weight:700;"
-          }, [uFazMassaChk, "🫓 Faz massa terceirizada? (pago à parte por massa)"]),
-          uValorMassaWrap
-        ]),
+        formField("Valor Base Salário (R$)", uValBase),
+        uMassaBox,
         uRecFields.wrapper,
         btnCreateUser
       ]
     })
   );
 
-  // 3. Usuários Cadastrados
-  const usersItems = state.usuarios.map((u) => {
-    const isAtivo = u.ativo !== false;
-    return el("div", { class: "item-row" }, [
-      el("div", { class: "item-top" }, [
-        el("div", {}, [
-          el("strong", { text: `${getUserDisplayName(u)} (${u.username || "sem login"})` }),
-          el("div", {
-            class: "page-subtitle",
-            text: `Perfil: ${u.perfil} • ${formatRecorrenciaLabel(u)}${u.faz_massa ? ` • 🫓 Massa (${formatMoney(u.valor_por_massa || 0)}/un)` : ""}${u.telefone_wpp ? ` • WPP: ${u.telefone_wpp}` : ""}`
-          })
-        ]),
-        el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
-          el("span", { class: `badge ${isAtivo ? "badge-success" : "badge-danger"}`, text: isAtivo ? "Ativo" : "Inativo" }),
-          el("button", {
-            type: "button",
-            class: "btn btn-outline btn-sm",
-            text: "✏️ Editar",
-            onClick: () => abrirModalEditarUsuario(u)
-          }),
-          u.id !== state.profile.id
-            ? el("button", {
-                type: "button",
-                class: `btn btn-sm ${isAtivo ? "btn-danger" : "btn-success"}`,
-                text: isAtivo ? "Desativar" : "Ativar",
-                onClick: async () => {
-                  await safeDbUpdate("usuarios", { ativo: !isAtivo }, "id", u.id);
-                  showToast(isAtivo ? "Usuário desativado." : "Usuário ativado.", "success");
-                  await loadAllData();
-                  renderMain();
-                }
-              })
-            : null
+  // Usuários Cadastrados
+  const usersItems = [];
+  for (const u of state.usuarios) {
+    const isSelf = u.id === state.profile.id;
+    const isActive = u.ativo !== false;
+
+    const btnEdit = el("button", {
+      type: "button",
+      class: "btn btn-outline btn-sm",
+      text: "✏️ Editar",
+      onClick: () => abrirModalEditarUsuario(u)
+    });
+
+    const btnToggle = el("button", {
+      type: "button",
+      class: `btn ${isActive ? "btn-warning" : "btn-success"} btn-sm`,
+      disabled: isSelf,
+      text: isActive ? "Desativar" : "Ativar",
+      onClick: async () => {
+        const { error } = await safeDbUpdate("usuarios", { ativo: !isActive }, "id", u.id);
+        if (error) {
+          showToast(`Erro ao atualizar usuário: ${error.message}`, "error");
+          return;
+        }
+        showToast(isActive ? "Usuário desativado." : "Usuário ativado.", "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    const btnDeleteUser = el("button", {
+      type: "button",
+      class: "btn btn-danger btn-sm",
+      disabled: isSelf,
+      text: "Excluir",
+      onClick: async () => {
+        const ok = await confirmAction({
+          title: "Excluir Usuário",
+          message: `Deseja realmente excluir o usuário "${getUserDisplayName(u)}"?`,
+          confirmLabel: "Excluir",
+          danger: true
+        });
+        if (!ok) return;
+
+        const { error } = await supabase.from("usuarios").delete().eq("id", u.id);
+        if (error) {
+          if (error.code === "23503") {
+            const { error: softErr } = await safeDbUpdate("usuarios", { ativo: false }, "id", u.id);
+            if (softErr) {
+              showToast(`Erro ao remover usuário: ${softErr.message}`, "error");
+              return;
+            }
+            showToast(`Usuário "${getUserDisplayName(u)}" desativado (histórico preservado).`, "success");
+            await loadAllData();
+            renderMain();
+            return;
+          }
+          showToast(`Erro ao excluir usuário: ${error.message}`, "error");
+          return;
+        }
+        showToast("Usuário excluído.", "success");
+        await loadAllData();
+        renderMain();
+      }
+    });
+
+    usersItems.push(
+      el("div", { class: "item-row" }, [
+        el("div", { class: "item-top" }, [
+          el("div", {}, [
+            el("strong", { text: `${getUserDisplayName(u)} (${u.username || "—"})` }),
+            el("div", {
+              class: "page-subtitle",
+              text: `Perfil: ${u.perfil} • Salário: ${formatMoney(u.valor_base_pagamento || 0)} • ${formatRecorrenciaLabel(u)}${u.faz_massa ? ` • 🫓 Massa: ${formatMoney(u.valor_por_massa || 0)}/un` : ""}`
+            })
+          ]),
+          el("div", { style: "display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;" }, [
+            el("span", { class: `badge ${isActive ? "badge-success" : "badge-danger"}`, text: isActive ? "Ativo" : "Inativo" }),
+            btnEdit,
+            btnToggle,
+            btnDeleteUser
+          ])
         ])
       ])
-    ]);
-  });
+    );
+  }
 
   container.append(
     createAdminAccordion({
-      key: "adm-cfg-usuarios-lista",
+      key: "adm-cfg-usuarios",
       title: "👥 Usuários Cadastrados",
-      subtitle: "Editar dados, ativar ou desativar contas da equipe",
+      subtitle: "Editar, ativar/desativar ou excluir contas do sistema",
       badgeText: `${state.usuarios.length} usuário(s)`,
-      badgeClass: "badge-info",
+      badgeClass: "badge-neutral",
       children: usersItems
     })
   );
-
-  // 4. Formas de Pagamento
-  const fpNome = el("input", { type: "text", placeholder: "Ex: PIX, Dinheiro, Cartão Crédito, Cartão Débito" });
-  const btnFp = el("button", {
-    type: "button",
-    class: "btn btn-primary",
-    text: "Adicionar Forma",
-    onClick: async () => {
-      if (!fpNome.value.trim()) return;
-      const { error } = await safeDbInsert("formas_pagamento", { nome: fpNome.value.trim(), ativo: true });
-      if (error) {
-        showToast(`Erro ao adicionar forma: ${error.message}`, "error");
-        return;
-      }
-      fpNome.value = "";
-      showToast("Forma de pagamento adicionada!", "success");
-      await loadAllData();
-      renderMain();
-    }
-  });
-
-  const fpList = state.formasPagamento.map((f) =>
-    el("div", { class: "item-row" }, [
-      el("div", { class: "item-top" }, [
-        el("strong", { text: f.nome }),
-        el("button", {
-          type: "button",
-          class: "btn btn-danger btn-sm",
-          text: "Excluir",
-          onClick: async () => {
-            await supabase.from("formas_pagamento").delete().eq("id", f.id);
-            await loadAllData();
-            renderMain();
-          }
-        })
-      ])
-    ])
-  );
-
-  container.append(
-    createAdminAccordion({
-      key: "adm-cfg-formas-pgto",
-      title: "💳 Formas de Pagamento",
-      subtitle: "Cadastrar ou remover formas de pagamento disponíveis",
-      badgeText: `${state.formasPagamento.length} forma(s)`,
-      badgeClass: "badge-neutral",
-      children: [
-        el("div", { class: "grid-2", style: "align-items:end;" }, [
-          formField("Nome da Forma de Pagamento", fpNome),
-          el("div", { class: "form-group" }, [btnFp])
-        ]),
-        ...fpList
-      ]
-    })
-  );
-
-  // 5. Dias para Considerar Conferência Desatualizada
-  const staleInp = el("input", { type: "number", min: "1", max: "90", value: state.staleDays });
-  const btnStale = el("button", {
-    type: "button",
-    class: "btn btn-primary",
-    text: "Salvar Regra",
-    onClick: () => {
-      state.staleDays = Math.max(1, Number(staleInp.value || 7));
-      showToast(`Regra atualizada para ${state.staleDays} dias.`, "success");
-      renderMain();
-    }
-  });
-
-  container.append(
-    createAdminAccordion({
-      key: "adm-cfg-desatualizacao",
-      title: "⏳ Dias para Considerar Conferência Desatualizada",
-      subtitle: "Define após quantos dias sem conferência o item é marcado como desatualizado",
-      badgeText: `${state.staleDays} dia(s)`,
-      badgeClass: "badge-warning",
-      children: [
-        el("div", { class: "grid-2", style: "align-items:end;" }, [
-          formField("Dias sem conferência", staleInp),
-          el("div", { class: "form-group" }, [btnStale])
-        ])
-      ]
-    })
-  );
 }
 
-// ==================== BOOT ====================
-async function init() {
-  applyTheme();
-  registerSW();
-  const { data: { session } } = await supabase.auth.getSession();
-  if (session) {
-    await handleAuthenticated(session);
+// ==================== INICIALIZAÇÃO ====================
+applyTheme();
+registerSW();
+syncFixedHeaderOffsets();
+
+(async function boot() {
+  const { data } = await supabase.auth.getSession();
+  if (data?.session) {
+    await handleAuthenticated(data.session);
   } else {
     $("#login-screen").classList.remove("hidden");
-    $("#app-shell").classList.add("hidden");
   }
-}
-
-init();
+})();
