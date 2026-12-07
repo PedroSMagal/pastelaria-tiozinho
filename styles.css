@@ -801,3 +801,14 @@ button:focus-visible {
   margin-bottom: 0.65rem;
   box-shadow: none;
 }
+
+.badge-purple {
+  background: rgba(147, 51, 234, 0.14);
+  color: #9333ea;
+  border: 1px solid currentColor;
+}
+
+html[data-theme="dark"] .badge-purple {
+  background: rgba(192, 132, 252, 0.16);
+  color: #c084fc;
+}
