@@ -118,6 +118,7 @@ const state = {
   categorias: [],
   fornecedores: [],
   pedidosFornecedor: [],
+  itensPedidoFornecedor: [],
   locaisCompra: [],
   mensagens: [],
   escalas: [],
@@ -606,6 +607,7 @@ function isLowStock(p) {
 
 function isNeedsShoppingList(p) {
   if (p.ativo === false) return false;
+  if (p.fornecedor_id) return false;
   if (state.comprasConcluidasIds[p.id]) return false;
   const openNeed = state.necessidadesCompra.find(
     (n) =>
@@ -924,6 +926,7 @@ async function loadAllData() {
     categorias,
     fornecedores,
     pedidosFornecedor,
+    itensPedidoFornecedor,
     locaisCompra,
     mensagens,
     escalas,
@@ -945,6 +948,7 @@ async function loadAllData() {
     safeSelect("categorias", "nome", true),
     safeSelect("fornecedores", "nome", true),
     safeSelect("pedidos_fornecedor", "criado_em", false),
+    safeSelect("itens_pedido_fornecedor", "id", true),
     safeSelect("locais_compra", "frequencia_uso", false),
     safeSelect("mensagens_equipe", "criado_em", false),
     safeSelect("escalas_folga", "data_folga", true),
@@ -967,6 +971,7 @@ async function loadAllData() {
   state.categorias = categorias;
   state.fornecedores = fornecedores;
   state.pedidosFornecedor = pedidosFornecedor;
+  state.itensPedidoFornecedor = itensPedidoFornecedor;
   state.locaisCompra = locaisCompra;
   state.mensagens = mensagens;
   state.escalas = escalas;
@@ -1044,12 +1049,14 @@ $("#btn-logout")?.addEventListener("click", async () => {
 });
 
 $("#btn-home-brand")?.addEventListener("click", () => {
+  if (state.activeTab !== "inicio") state.adminOpenPanels = {};
   state.activeTab = "inicio";
   renderNav();
   renderMain();
 });
 
 $("#btn-quick-home")?.addEventListener("click", () => {
+  if (state.activeTab !== "inicio") state.adminOpenPanels = {};
   state.activeTab = "inicio";
   renderNav();
   renderMain();
@@ -1107,7 +1114,7 @@ function getTabsForRole() {
       { id: "ponto", label: "📸 Ponto (Entrada/Saída)" }
     ];
     if (state.profile?.faz_massa) {
-      tabs.push({ id: "massa", label: "🫓 Produção de Massa" });
+      tabs.push({ id: "massa", label: "🫓 Massas" });
     }
     tabs.push(
       { id: "conferir", label: "📋 Conferir Estoque" },
@@ -1157,6 +1164,9 @@ function renderNav() {
         class: `nav-btn ${state.activeTab === t.id ? "active" : ""}`,
         "aria-current": state.activeTab === t.id ? "page" : null,
         onClick: () => {
+          if (state.activeTab !== t.id) {
+            state.adminOpenPanels = {};
+          }
           state.activeTab = t.id;
           renderNav();
           renderMain();
@@ -2125,8 +2135,8 @@ function renderFuncHub(container) {
   if (state.profile?.faz_massa) {
     tiles.push({
       icon: "🫓",
-      title: "Produção de Massa",
-      desc: `Registrar massas feitas (${formatMoney(state.profile.valor_por_massa || 0)}/massa — à parte)`,
+      title: "Massas",
+      desc: `Registrar quantidade de massas feitas (${formatMoney(state.profile.valor_por_massa || 0)}/massa)`,
       badge: totalMassas > 0 ? formatMoney(totalMassas) : null,
       tab: "massa"
     });
@@ -2851,29 +2861,127 @@ function renderFuncMensagens(container) {
 // ==================== RECEBIMENTO DE ENTREGAS ====================
 async function abrirModalRecebimento(pedido) {
   const forn = state.fornecedores.find((f) => f.id === pedido.fornecedor_id);
+  const itensPed = state.itensPedidoFornecedor.filter((ip) => ip.pedido_id === pedido.id);
+
   openModal(`Confirmar Recebimento — ${forn?.nome || "Fornecedor"}`, (body) => {
     const cobradoInput = createMoneyInput({ value: pedido.valor_total || 0, placeholder: "0,00" });
     const pagoInput = createMoneyInput({ value: pedido.valor_pago || 0, placeholder: "0,00" });
-    const obsInput = el("input", { type: "text", placeholder: "Ex: Tudo certo / Faltou 2 caixas" });
+    const obsInput = el("input", { type: "text", value: pedido.observacao || "", placeholder: "Ex: Tudo certo / Faltou 2 caixas" });
+
+    if (itensPed.length) {
+      const resumoItens = el("div", { class: "card", style: "background:var(--primary-soft); margin-bottom:0.75rem;" }, [
+        el("strong", { text: "Itens deste pedido:" }),
+        ...itensPed.map((ip) => {
+          const prod = state.produtos.find((p) => p.id === ip.produto_id);
+          return el("div", {
+            class: "page-subtitle",
+            text: `• ${prod ? getProdutoLabelWithEmoji(prod) : "Produto"}: ${ip.quantidade_solicitada} ${prod?.unidade || "un"}`
+          });
+        })
+      ]);
+      body.append(resumoItens);
+    }
 
     const btnConfirm = el("button", {
       type: "button",
       class: "btn btn-success btn-block",
       text: "✓ Confirmar Entrega e Atualizar Estoque",
       onClick: async () => {
-        const { error } = await supabase.rpc("confirmar_recebimento_pedido_v2", {
+        const valorCobrado = parseMoneyInput(cobradoInput.value);
+        const valorPagoAgora = parseMoneyInput(pagoInput.value);
+        const obsTxt = obsInput.value.trim() || null;
+
+        let rpcWorked = false;
+        const { error: rpcErr } = await supabase.rpc("confirmar_recebimento_pedido_v2", {
           p_pedido_id: pedido.id,
-          p_valor_cobrado: parseMoneyInput(cobradoInput.value),
-          p_valor_pago_agora: parseMoneyInput(pagoInput.value),
-          p_observacao: obsInput.value.trim() || null
+          p_valor_cobrado: valorCobrado,
+          p_valor_pago_agora: valorPagoAgora,
+          p_observacao: obsTxt
         });
 
-        if (error) {
-          showToast(`Erro ao confirmar recebimento: ${error.message}`, "error");
-          return;
+        if (!rpcErr) {
+          rpcWorked = true;
         }
+
+        if (!rpcWorked) {
+          const nowIso = new Date().toISOString();
+          const { error: upPedErr } = await safeDbUpdate(
+            "pedidos_fornecedor",
+            {
+              status: "RECEBIDO",
+              valor_total: valorCobrado,
+              valor_pago: valorPagoAgora,
+              observacao: obsTxt,
+              data_recebimento: nowIso
+            },
+            "id",
+            pedido.id
+          );
+
+          if (upPedErr) {
+            showToast(`Erro ao confirmar recebimento: ${upPedErr.message}`, "error");
+            return;
+          }
+
+          // Atualiza estoque dos itens do pedido
+          for (const ip of itensPed) {
+            const prod = state.produtos.find((p) => p.id === ip.produto_id);
+            if (!prod) continue;
+            const anterior = Number(prod.quantidade_atual || 0);
+            const qtdAdd = Number(ip.quantidade_solicitada || 0);
+            const novaQtd = anterior + qtdAdd;
+
+            await safeDbUpdate(
+              "produtos",
+              {
+                quantidade_atual: novaQtd,
+                ultima_conferencia_em: nowIso,
+                atualizado_em: nowIso
+              },
+              "id",
+              prod.id
+            );
+
+            await safeDbInsert("movimentacoes_estoque", {
+              produto_id: prod.id,
+              usuario_id: state.profile.id,
+              tipo: "ENTRADA_FORNECEDOR",
+              quantidade_anterior: anterior,
+              quantidade_movimentada: qtdAdd,
+              quantidade_nova: novaQtd,
+              observacao: `Recebimento pedido ${forn?.nome || ""}`,
+              criado_em: nowIso
+            });
+          }
+
+          // Ajusta saldo devedor do fornecedor com a diferença entre valor já lançado no pedido e o valor final cobrado menos pago agora
+          if (forn) {
+            const valorJaLancado = Number(pedido.valor_total || 0);
+            const diferencaCobrada = valorCobrado - valorJaLancado;
+            const novoSaldoForn = Math.max(
+              Number(forn.saldo_devedor || 0) + diferencaCobrada - valorPagoAgora,
+              0
+            );
+            await safeDbUpdate(
+              "fornecedores",
+              { saldo_devedor: novoSaldoForn },
+              "id",
+              forn.id
+            );
+
+            if (valorPagoAgora > 0) {
+              await safeDbInsert("pagamentos_fornecedores", {
+                fornecedor_id: forn.id,
+                valor: valorPagoAgora,
+                forma_pagamento: "PIX",
+                observacao: `Pago no recebimento do pedido${obsTxt ? ` • ${obsTxt}` : ""}`
+              });
+            }
+          }
+        }
+
         closeModal();
-        showToast("Recebimento confirmado e estoque atualizado!", "success");
+        showToast("Recebimento confirmado, saldo e estoque atualizados!", "success");
         await loadAllData();
         renderNav();
         renderMain();
@@ -2881,8 +2989,8 @@ async function abrirModalRecebimento(pedido) {
     });
 
     body.append(
-      formField("Valor Total Cobrado (R$)", cobradoInput),
-      formField("Valor Pago Agora (R$)", pagoInput),
+      formField("Valor Total Cobrado (R$)", cobradoInput, { helpText: "Ajuste aqui caso o pedido tenha itens por peso variável" }),
+      formField("Valor Pago Agora na Entrega (R$)", pagoInput),
       formField("Observação da Entrega", obsInput),
       btnConfirm
     );
@@ -3502,6 +3610,7 @@ function renderAdminHub(container) {
           class: "btn btn-primary btn-sm",
           text: "🛒 Compra em Mercado",
           onClick: () => {
+            state.adminOpenPanels = {};
             state.activeTab = "compras_mercado";
             renderNav();
             renderMain();
@@ -3512,6 +3621,7 @@ function renderAdminHub(container) {
           class: "btn btn-outline btn-sm",
           text: "📋 Conferir Estoque",
           onClick: () => {
+            state.adminOpenPanels = {};
             state.activeTab = "conferir_admin";
             renderNav();
             renderMain();
@@ -3522,6 +3632,7 @@ function renderAdminHub(container) {
           class: "btn btn-success btn-sm",
           text: "💰 Financeiro & Dívidas",
           onClick: () => {
+            state.adminOpenPanels = {};
             state.activeTab = "financeiro";
             renderNav();
             renderMain();
@@ -3532,6 +3643,7 @@ function renderAdminHub(container) {
           class: "btn btn-outline btn-sm",
           text: "👤 Minha Conta",
           onClick: () => {
+            state.adminOpenPanels = {};
             state.activeTab = "minha_conta";
             renderNav();
             renderMain();
@@ -3700,20 +3812,20 @@ function renderAdminHub(container) {
 }
 
 // ==================== FORNECEDORES (PEDIDOS APENAS VIA WHATSAPP) ====================
-function formatWhatsAppOrderMessage(fornecedor, itens) {
+function formatWhatsAppOrderMessage(fornecedor, itens, observacaoCustom = "") {
   const lines = [
-    `*PASTELARIA DO TIOZINHO*`,
-    `Olá, *${fornecedor.nome}*! Segue nosso pedido de reposição:`,
+    "Olá, nós da *Pastelaria do Tiozinho* queremos:",
     ""
   ];
   for (const it of itens) {
-    const precoInfo = it.tipoPrecificacao === "FIXO" && it.valorUnit > 0
-      ? ` — ${formatMoney(it.valorUnit)}/${it.unidade} (Total: *${formatMoney(it.qty * it.valorUnit)}*)`
-      : " — _(valor conforme peso/entrega)_";
-    lines.push(`• *${it.nome}*: *${it.qty} ${it.unidade || "un"}*${precoInfo}`);
+    const nomeLimpo = String(it.nomeRaw || it.nome || "").trim();
+    lines.push(`- ${nomeLimpo} - ${it.qty} ${it.unidade || "un"}`);
   }
-  lines.push("");
-  lines.push(fornecedor.mensagem_padrao ? `_${fornecedor.mensagem_padrao}_` : "*Por favor, confirme disponibilidade, valor e previsão de entrega.*");
+  const obsFinal = (observacaoCustom || fornecedor.mensagem_padrao || "").trim();
+  if (obsFinal) {
+    lines.push("");
+    lines.push(`*Observação:* ${obsFinal}`);
+  }
   return lines.join("\n");
 }
 
@@ -3956,6 +4068,7 @@ function renderAdminFornecedores(container) {
     const lowProds = prodsForn.filter(isLowStock);
     const itemsDraft = (lowProds.length ? lowProds : prodsForn).map((p) => ({
       id: p.id,
+      nomeRaw: p.nome,
       nome: getProdutoLabelWithEmoji(p),
       unidade: p.unidade || "un",
       tipoPrecificacao: p.tipo_precificacao || "FIXO",
@@ -4049,6 +4162,12 @@ function renderAdminFornecedores(container) {
         );
       }
 
+      const obsPedidoInp = el("input", {
+        type: "text",
+        value: f.mensagem_padrao || "",
+        placeholder: "Observação para este pedido no WhatsApp (opcional)"
+      });
+
       const btnWpp = el("button", {
         type: "button",
         class: "btn btn-success btn-block",
@@ -4064,17 +4183,24 @@ function renderAdminFornecedores(container) {
             (acc, x) => acc + (x.tipoPrecificacao === "FIXO" ? x.qty * x.valorUnit : 0),
             0
           );
+          const obsTxt = obsPedidoInp.value.trim() || null;
 
-          const { data: ped } = await safeDbInsert(
+          const { data: ped, error: pedErr } = await safeDbInsert(
             "pedidos_fornecedor",
             {
               fornecedor_id: f.id,
               status: "SOLICITADO",
               valor_total: valorEstimadoFixo,
+              observacao: obsTxt,
               data_solicitacao: new Date().toISOString()
             },
             { returnRow: true }
           );
+
+          if (pedErr) {
+            showToast(`Erro ao registrar pedido: ${pedErr.message}`, "error");
+            return;
+          }
 
           if (ped?.id) {
             for (const x of chosen) {
@@ -4088,8 +4214,19 @@ function renderAdminFornecedores(container) {
             }
           }
 
+          // Atualiza imediatamente o valor devido ao fornecedor com o total conhecido do pedido
+          if (valorEstimadoFixo > 0) {
+            const novoSaldo = Number(f.saldo_devedor || 0) + valorEstimadoFixo;
+            await safeDbUpdate(
+              "fornecedores",
+              { saldo_devedor: novoSaldo },
+              "id",
+              f.id
+            );
+          }
+
           const phone = normalizePhoneBR(getFornecedorPhone(f));
-          const text = encodeURIComponent(formatWhatsAppOrderMessage(f, chosen));
+          const text = encodeURIComponent(formatWhatsAppOrderMessage(f, chosen, obsTxt || ""));
           if (phone) {
             window.open(`https://wa.me/${phone}?text=${text}`, "_blank", "noopener");
           } else {
@@ -4102,7 +4239,7 @@ function renderAdminFornecedores(container) {
         }
       });
 
-      fornBodyItems.push(btnWpp);
+      fornBodyItems.push(formField("Observação do pedido (WhatsApp)", obsPedidoInp), btnWpp);
     } else {
       fornBodyItems.push(el("p", { class: "page-subtitle", text: "Nenhum produto vinculado a este fornecedor ainda." }));
     }
@@ -4152,6 +4289,224 @@ function renderAdminFornecedores(container) {
       children: [recebimentosBody]
     })
   );
+
+  // Histórico de Pedidos aos Fornecedores (com edição de valor para peso variável)
+  const fornMapAll = Object.fromEntries(state.fornecedores.map((f) => [f.id, f]));
+  const pedidosOrdenados = [...state.pedidosFornecedor].sort(
+    (a, b) => new Date(b.data_solicitacao || b.criado_em || 0).getTime() - new Date(a.data_solicitacao || a.criado_em || 0).getTime()
+  );
+
+  const histPedidosItems = [];
+  if (!pedidosOrdenados.length) {
+    histPedidosItems.push(el("p", { class: "page-subtitle", text: "Nenhum pedido feito para fornecedores ainda." }));
+  } else {
+    for (const ped of pedidosOrdenados) {
+      const fornObj = fornMapAll[ped.fornecedor_id];
+      const itensDoPedido = state.itensPedidoFornecedor.filter((ip) => ip.pedido_id === ped.id);
+      const temPesoVariavel = itensDoPedido.some((ip) => {
+        const pr = state.produtos.find((p) => p.id === ip.produto_id);
+        return pr?.tipo_precificacao === "VARIAVEL" || Number(ip.valor_unitario || 0) === 0;
+      });
+      const resumoItensTxt = itensDoPedido.length
+        ? itensDoPedido
+            .map((ip) => {
+              const pr = state.produtos.find((p) => p.id === ip.produto_id);
+              return `${pr?.nome || "Item"} (${ip.quantidade_solicitada} ${pr?.unidade || "un"})`;
+            })
+            .join(", ")
+        : "Itens não detalhados";
+
+      const isRecebido = ped.status === "RECEBIDO";
+      const valorAtualPed = Number(ped.valor_total || 0);
+
+      const btnEditarPedido = el("button", {
+        type: "button",
+        class: "btn btn-outline btn-sm",
+        text: "✏️ Editar Valor / Pedido",
+        onClick: () => abrirModalEditarPedidoFornecedor(ped, fornObj, itensDoPedido)
+      });
+
+      histPedidosItems.push(
+        el("div", { class: `item-row ${temPesoVariavel && valorAtualPed === 0 ? "alert-low" : ""}` }, [
+          el("div", { class: "item-top" }, [
+            el("div", {}, [
+              el("strong", { text: `${fornObj?.nome || "Fornecedor"} • ${formatDateTime(ped.data_solicitacao || ped.criado_em)}` }),
+              el("div", { class: "page-subtitle", text: `Itens: ${resumoItensTxt}` }),
+              el("div", {
+                class: "page-subtitle",
+                text: `Valor Total: ${formatMoney(valorAtualPed)}${ped.observacao ? ` • Obs: ${ped.observacao}` : ""}`
+              })
+            ]),
+            el("div", { style: "display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;" }, [
+              temPesoVariavel && valorAtualPed === 0
+                ? el("span", { class: "badge badge-warning", text: "Peso variável — informar valor" })
+                : null,
+              el("span", {
+                class: `badge ${isRecebido ? "badge-success" : "badge-warning"}`,
+                text: ped.status || "SOLICITADO"
+              }),
+              btnEditarPedido
+            ])
+          ])
+        ])
+      );
+    }
+  }
+
+  container.append(
+    createAdminAccordion({
+      key: "adm-forn-historico",
+      title: "📜 Histórico de Pedidos aos Fornecedores",
+      subtitle: "Consulte todos os pedidos feitos e edite o valor (especialmente pedidos por peso variável)",
+      badgeText: `${pedidosOrdenados.length} pedido(s)`,
+      badgeClass: "badge-info",
+      children: histPedidosItems
+    })
+  );
+}
+
+function abrirModalEditarPedidoFornecedor(pedido, fornObj, itensDoPedido) {
+  openModal(`✏️ Editar Pedido — ${fornObj?.nome || "Fornecedor"}`, (body) => {
+    const valorAnterior = Number(pedido.valor_total || 0);
+    const valTotalInp = createMoneyInput({ value: valorAnterior, placeholder: "0,00" });
+    const statusSel = el("select", {}, [
+      el("option", { value: "SOLICITADO", text: "Solicitado (Aguardando entrega)", selected: (pedido.status || "SOLICITADO") === "SOLICITADO" }),
+      el("option", { value: "RECEBIDO", text: "Recebido", selected: pedido.status === "RECEBIDO" }),
+      el("option", { value: "CANCELADO", text: "Cancelado", selected: pedido.status === "CANCELADO" })
+    ]);
+    const obsInp = el("input", { type: "text", value: pedido.observacao || "", placeholder: "Observação do pedido / peso final" });
+
+    const itemInputs = itensDoPedido.map((ip) => {
+      const pr = state.produtos.find((p) => p.id === ip.produto_id);
+      const qInp = el("input", {
+        type: "number",
+        step: "any",
+        min: "0",
+        value: ip.quantidade_solicitada ?? 0,
+        style: "max-width:100px;"
+      });
+      const subInp = createMoneyInput({
+        value: ip.subtotal || 0,
+        placeholder: "0,00",
+        style: "max-width:120px;"
+      });
+      return { ip, pr, qInp, subInp };
+    });
+
+    if (itemInputs.length) {
+      const boxItens = el("div", { class: "card", style: "margin-bottom:0.75rem;" }, [
+        el("strong", { text: "Itens do Pedido (ajuste peso/quantidade ou valor por item):" })
+      ]);
+
+      const recalcSum = () => {
+        const somaItens = itemInputs.reduce((acc, x) => acc + parseMoneyInput(x.subInp.value), 0);
+        if (somaItens > 0) {
+          valTotalInp.value = formatMoneyInputStr(String(Math.round(somaItens * 100)));
+        }
+      };
+
+      for (const x of itemInputs) {
+        x.subInp.addEventListener("input", recalcSum);
+        boxItens.append(
+          el("div", { class: "item-row" }, [
+            el("div", { class: "item-top" }, [
+              el("strong", { text: `${x.pr?.nome || "Item"} (${x.pr?.unidade || "un"})` }),
+              el("div", { style: "display:flex; gap:0.4rem; align-items:center;" }, [
+                el("span", { class: "page-subtitle", text: "Qtd:" }),
+                x.qInp,
+                el("span", { class: "page-subtitle", text: "Valor R$:" }),
+                x.subInp
+              ])
+            ])
+          ])
+        );
+      }
+      body.append(boxItens);
+    }
+
+    const btnSalvarPed = el("button", {
+      type: "button",
+      class: "btn btn-success btn-block",
+      text: "✓ Salvar Pedido e Atualizar Saldo do Fornecedor",
+      onClick: async () => {
+        const novoValor = parseMoneyInput(valTotalInp.value);
+        const novoStatus = statusSel.value;
+        const obsTxt = obsInp.value.trim() || null;
+
+        const { error: upPedErr } = await safeDbUpdate(
+          "pedidos_fornecedor",
+          {
+            valor_total: novoValor,
+            status: novoStatus,
+            observacao: obsTxt
+          },
+          "id",
+          pedido.id
+        );
+
+        if (upPedErr) {
+          showToast(`Erro ao atualizar pedido: ${upPedErr.message}`, "error");
+          return;
+        }
+
+        for (const x of itemInputs) {
+          const novaQtd = Number(x.qInp.value || 0);
+          const novoSub = parseMoneyInput(x.subInp.value);
+          const novoUnit = novaQtd > 0 && novoSub > 0 ? novoSub / novaQtd : Number(x.ip.valor_unitario || 0);
+          await safeDbUpdate(
+            "itens_pedido_fornecedor",
+            {
+              quantidade_solicitada: novaQtd,
+              valor_unitario: novoUnit,
+              subtotal: novoSub
+            },
+            "id",
+            x.ip.id
+          );
+        }
+
+        // Atualiza saldo_devedor do fornecedor refletindo a diferença de valor (ou estorno se cancelado)
+        if (fornObj) {
+          const eraCancelado = pedido.status === "CANCELADO";
+          const agoraCancelado = novoStatus === "CANCELADO";
+          let deltaSaldo = 0;
+
+          if (!eraCancelado && agoraCancelado) {
+            deltaSaldo = -valorAnterior;
+          } else if (eraCancelado && !agoraCancelado) {
+            deltaSaldo = novoValor;
+          } else if (!agoraCancelado) {
+            deltaSaldo = novoValor - valorAnterior;
+          }
+
+          if (deltaSaldo !== 0) {
+            const saldoAtualizado = Math.max(Number(fornObj.saldo_devedor || 0) + deltaSaldo, 0);
+            await safeDbUpdate(
+              "fornecedores",
+              { saldo_devedor: saldoAtualizado },
+              "id",
+              fornObj.id
+            );
+          }
+        }
+
+        closeModal();
+        showToast("Pedido atualizado e saldo do fornecedor recalculado!", "success");
+        await loadAllData();
+        renderNav();
+        renderMain();
+      }
+    });
+
+    body.append(
+      el("div", { class: "grid-2" }, [
+        formField("Valor Total do Pedido (R$)", valTotalInp, { required: true }),
+        formField("Status do Pedido", statusSel)
+      ]),
+      formField("Observação", obsInp),
+      btnSalvarPed
+    );
+  });
 }
 
 // ==================== PAGAR MASSAS TERCEIRIZADAS À PARTE (ADMIN) ====================
@@ -4423,7 +4778,7 @@ function renderAdminFuncionariosPainel(container) {
             el("strong", { text: getUserDisplayName(u) }),
             el("div", {
               class: "page-subtitle",
-              text: `Tempo: ${formatDurationMinutes(jornada.totalMinutes)} • Salário: ${u.forma_pagamento_salario || "MENSAL"} (${formatMoney(u.valor_base_pagamento || 0)}) • ${formatRecorrenciaLabel(u)}${u.faz_massa ? ` • 🫓 Massa: ${formatMoney(u.valor_por_massa || 0)}/un` : ""}`
+              text: `Tempo: ${formatDurationMinutes(jornada.totalMinutes)} • Salário: ${formatMoney(u.valor_base_pagamento || 0)} • ${formatRecorrenciaLabel(u)}${u.faz_massa ? ` • 🫓 Massa: ${formatMoney(u.valor_por_massa || 0)}/un` : ""}`
             })
           ]),
           el("div", { style: "display:flex; gap:0.4rem; flex-wrap:wrap; align-items:center;" }, [
@@ -4698,10 +5053,17 @@ function renderAdminFuncionariosPainel(container) {
         showToast("Selecione um funcionário com telefone WhatsApp cadastrado.", "warning");
         return;
       }
-      const txt = encodeURIComponent(`*PASTELARIA DO TIOZINHO*
-*${tituloMsg.value.trim() || "Aviso"}*
-
-${corpoMsg.value.trim()}`);
+      const nomeFunc = getUserDisplayName(target, "Funcionário");
+      const tituloTxt = tituloMsg.value.trim() || "Aviso";
+      const infoTxt = corpoMsg.value.trim();
+      const msgFormatada = [
+        `Olá, ${nomeFunc} esta mensagem é sobre ${tituloTxt}`,
+        "",
+        `- ${infoTxt}`,
+        "",
+        "Agradeço a atenção, até mais!"
+      ].join("\n");
+      const txt = encodeURIComponent(msgFormatada);
       window.open(`https://wa.me/${phone}?text=${txt}`, "_blank", "noopener");
     }
   });
@@ -5009,12 +5371,40 @@ function renderAdminProdutos(container) {
   const prodListWrap = el("div", {});
   buildFilterBar(prodListWrap, { showSort: true, defaultSort: "alfabetica" });
 
-  const list = getFilteredProdutos();
+  const isProdutoCompradoSemAtualizar = (p) => {
+    if (!isLowStock(p)) return false;
+    if (state.comprasConcluidasIds[p.id]) return true;
+    const lastNeed = state.necessidadesCompra.find((n) => n.produto_id === p.id);
+    if (lastNeed && lastNeed.status === "CONCLUIDA") return true;
+    const pedAberto = state.pedidosFornecedor.some(
+      (ped) =>
+        ped.status !== "RECEBIDO" &&
+        ped.status !== "CANCELADO" &&
+        state.itensPedidoFornecedor.some((ip) => ip.pedido_id === ped.id && ip.produto_id === p.id)
+    );
+    return pedAberto;
+  };
+
+  const list = getFilteredProdutos().sort((a, b) => {
+    const aComprado = isProdutoCompradoSemAtualizar(a);
+    const bComprado = isProdutoCompradoSemAtualizar(b);
+    const aBaixoNaoComprado = isLowStock(a) && !aComprado;
+    const bBaixoNaoComprado = isLowStock(b) && !bComprado;
+
+    const rankA = aBaixoNaoComprado ? 0 : aComprado ? 1 : 2;
+    const rankB = bBaixoNaoComprado ? 0 : bComprado ? 1 : 2;
+    if (rankA !== rankB) return rankA - rankB;
+    return 0;
+  });
+
   if (!list.length) {
     prodListWrap.append(el("p", { class: "page-subtitle", text: "Nenhum produto encontrado." }));
   } else {
     for (const p of list) {
       const sub = getSubgrupo(p);
+      const compradoSemAtualizar = isProdutoCompradoSemAtualizar(p);
+      const baixoNaoComprado = isLowStock(p) && !compradoSemAtualizar;
+
       const btnEditProd = el("button", {
         type: "button",
         class: "btn btn-outline btn-sm",
@@ -5030,7 +5420,7 @@ function renderAdminProdutos(container) {
       });
 
       prodListWrap.append(
-        el("div", { class: `item-row ${isLowStock(p) ? "alert-low" : ""}` }, [
+        el("div", { class: `item-row ${baixoNaoComprado ? "alert-low" : ""}` }, [
           el("div", { class: "item-top" }, [
             el("div", {}, [
               el("strong", { text: getProdutoLabelWithEmoji(p) }),
@@ -5040,6 +5430,8 @@ function renderAdminProdutos(container) {
               })
             ]),
             el("div", { style: "display:flex; gap:0.4rem; align-items:center; flex-wrap:wrap;" }, [
+              compradoSemAtualizar ? el("span", { class: "badge badge-warning", text: "Comprado" }) : null,
+              baixoNaoComprado ? el("span", { class: "badge badge-danger", text: "Abaixo do mínimo" }) : null,
               el("span", { class: "badge badge-info", text: `${getSubgrupoEmoji(sub)} ${sub}` }),
               btnEditProd,
               btnDelProd
@@ -5487,19 +5879,26 @@ function renderAdminDividasSection(container) {
         }
       });
 
+      const statusDetalheTxt = d.status === "PARCIAL"
+        ? `Status: Pagamento Parcial (Pago: ${formatMoney(pago)} • Resta: ${formatMoney(restante)})`
+        : `Status: ${statusLabel}${d.status !== "PAGO" ? ` • Resta: ${formatMoney(restante)}` : ""}`;
+
       listItems.push(
         el("div", { class: `item-row ${d.status !== "PAGO" ? "alert-low" : ""}` }, [
           el("div", { class: "item-top" }, [
             el("div", {}, [
-              el("strong", { text: `${d.titulo} • ${formatMoney(tot)}` }),
+              el("strong", { text: `${d.titulo} • Valor Total: ${formatMoney(tot)} • ${statusDetalheTxt}` }),
               el("div", {
                 class: "page-subtitle",
-                text: `Vencimento: ${formatDateBR(d.data_vencimento)} • Frequência: ${d.recorrencia} • Pago: ${formatMoney(pago)} • Resta: ${formatMoney(restante)}`
+                text: `Vencimento: ${formatDateBR(d.data_vencimento)} • Frequência: ${d.recorrencia}`
               })
             ]),
             el("div", { style: "display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;" }, [
               alertaPrazo ? el("span", { class: "badge badge-warning", text: dias <= 0 ? "Vence hoje/atrasado!" : `Vence em ${dias}d` }) : null,
-              el("span", { class: `badge ${badgeClass}`, text: statusLabel }),
+              el("span", {
+                class: `badge ${badgeClass}`,
+                text: d.status === "PARCIAL" ? `Parcial • Pago: ${formatMoney(pago)}` : statusLabel
+              }),
               d.status !== "PAGO" ? btnAbaterDiv : null,
               btnDelDiv
             ])
