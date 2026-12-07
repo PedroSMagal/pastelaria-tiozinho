@@ -28,7 +28,8 @@ const FIXED_SUBGRUPOS = [
   "Embalagens e Delivery",
   "Bebidas",
   "Massa",
-  "Salgado"
+  "Salgado",
+  "Tempero"
 ];
 
 const SUBGRUPO_EMOJIS = {
@@ -38,7 +39,8 @@ const SUBGRUPO_EMOJIS = {
   "Embalagens e Delivery": "📦",
   "Bebidas": "🧃",
   "Massa": "🫓",
-  "Salgado": "🥐"
+  "Salgado": "🥐",
+  "Tempero": "🥗"
 };
 
 function getSubgrupoEmoji(subgrupo) {
